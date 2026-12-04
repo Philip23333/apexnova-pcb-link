@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PCB 输入输出观测</title>
+  <link rel="stylesheet" href="/observer.css">
+  <script src="/observer.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand">PCB 仿真</div>
+    <span id="connection" class="connection" role="status">连接中</span>
+  </header>
+  <main>
+    <div class="page-heading">
+      <h1>输入输出观测</h1>
+      <label class="run-control" for="runs">任务运行
+        <select id="runs" disabled><option value="">等待运行记录</option></select>
+      </label>
+    </div>
+    <p id="notice" class="notice" role="status">正在读取 PCB 运行记录…</p>
+    <div id="workspace" hidden>
+      <section class="overview surface" aria-label="运行概览">
+        <dl class="metrics">
+          <div><dt>运行状态</dt><dd><span id="run-status" class="status"></span></dd></div>
+          <div><dt>仿真设备</dt><dd id="device" class="mono"></dd></div>
+          <div><dt>结束动作</dt><dd id="finish"></dd></div>
+          <div><dt>飞控结果</dt><dd id="result" class="mono"></dd></div>
+          <div><dt>成片</dt><dd id="count" class="mono"></dd></div>
+        </dl>
+        <div class="run-meta">
+          <span id="run-id" class="mono"></span>
+          <time id="started-at"></time>
+        </div>
+      </section>
+      <div class="columns">
+        <section class="surface input" aria-labelledby="input-title">
+          <div class="section-head">
+            <div><h2 id="input-title">任务输入</h2><p>平台 → PCB</p></div>
+          </div>
+          <div id="plan" class="plan"></div>
+          <details class="raw">
+            <summary><code>mission_pack</code> JSON</summary>
+            <pre id="pack"></pre>
+          </details>
+        </section>
+        <section class="surface" aria-labelledby="events-title">
+          <div class="section-head events-head">
+            <div><h2 id="events-title">执行记录</h2><p id="event-count"></p></div>
+            <label class="filter" for="channel">链路
+              <select id="channel">
+                <option value="all">全部</option>
+                <option value="platform">平台</option>
+                <option value="flight">飞控</option>
+                <option value="payload">吊舱</option>
+                <option value="internal">PCB 内部</option>
+              </select>
+            </label>
+          </div>
+          <div class="event-list">
+            <table>
+              <thead><tr><th scope="col">时间</th><th scope="col">方向</th><th scope="col">事件</th><th scope="col">位置 / 结果</th></tr></thead>
+              <tbody id="events"></tbody>
+            </table>
+          </div>
+          <details class="raw" id="event-detail" hidden>
+            <summary id="event-label">事件 JSON</summary>
+            <pre id="event-json"></pre>
+          </details>
+        </section>
+      </div>
+      <section class="surface photos" aria-labelledby="photos-title">
+        <div class="section-head"><div><h2 id="photos-title">吊舱成片</h2><p>曝光时位置与实测姿态</p></div></div>
+        <div id="gallery" class="gallery"></div>
+      </section>
+    </div>
+  </main>
+  <dialog id="preview">
+    <form method="dialog"><button aria-label="关闭照片预览">关闭</button></form>
+    <img id="preview-image" alt="">
+    <p id="preview-caption"></p>
+  </dialog>
+</body>
+</html>

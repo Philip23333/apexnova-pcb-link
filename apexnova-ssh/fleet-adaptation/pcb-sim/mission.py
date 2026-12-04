@@ -1,0 +1,374 @@
+"""PCB mission validation and execution."""
+import json
+import math
+import subprocess
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from uuid import UUID, uuid5
+
+from flight import Flight
+
+
+def number(value, low, high):
+    if type(value) not in (int, float) or not low <= value <= high:
+        raise ValueError(f'数值须在 {low} 至 {high} 之间')
+
+
+def validate(pack, device, max_waypoints):
+    if type(pack['version']) is not int or pack['version'] != 1 or pack['device_id'] != device:
+        raise ValueError('版本或仿真设备无效')
+    if str(UUID(pack['run_id'])) != pack['run_id']:
+        raise ValueError('运行 ID 需使用标准 UUID')
+    flight, payload = pack['flight'], pack['payload']
+    takeoff, points = flight['takeoff'], flight['points']
+    number(takeoff['height_m'], 2, 50)
+    if takeoff['height_ref'] != 'HOME_RELATIVE' or flight['finish'] not in ('RTL', 'HOLD', 'LAND'):
+        raise ValueError('起飞高度基准或结束动作无效')
+    if flight.get('failure_finish', 'RTL') not in ('RTL', 'HOLD', 'LAND'):
+        raise ValueError('异常收尾无效')
+    if not 1 <= len(points) <= max_waypoints:
+        raise ValueError(f'航点数量须在 1 至 {max_waypoints} 之间')
+    if (payload['yaw_ref'], payload['pitch_convention']) != ('TRUE_NORTH', 'DOWN_POSITIVE'):
+        raise ValueError('吊舱参考系无效')
+    ids = [p['id'] for p in points]
+    if any(not isinstance(i, str) or not i or len(i) > 32 for i in ids) or len(set(ids)) != len(ids):
+        raise ValueError('点位 ID 无效或重复')
+    for point in points:
+        number(point['lat'], -89.99, 89.99)
+        number(point['lon'], -180, 180)
+        number(point['speed_mps'], .3, 8)
+        number(point.get('hold_s', 0), 0, 32767)
+        if point['height_ref'] not in ('HOME_RELATIVE', 'MSL'):
+            raise ValueError('点位高度基准无效')
+        number(point['height_m'], 2 if point['height_ref'] == 'HOME_RELATIVE' else -400,
+               50 if point['height_ref'] == 'HOME_RELATIVE' else 5000)
+    singles, segments = {}, {}
+    adjacent = dict(zip(zip(ids, ids[1:]), zip(points, points[1:])))
+    for action in payload['actions']:
+        if action['type'] == 'SINGLE':
+            point = action['at']
+            if point not in ids or point in singles:
+                raise ValueError('单拍点位无效或重复')
+            number(action['yaw_deg'], 0, 360)
+            number(action['pitch_deg'], -90, 90)
+            singles[point] = action
+        elif action['type'] == 'DISTANCE':
+            key = (action['from'], action['to'])
+            if key not in adjacent or key in segments:
+                raise ValueError('定距航段或姿态引用无效')
+            if 'pose' in action:
+                number(action['pose']['yaw_deg'], 0, 360)
+                number(action['pose']['pitch_deg'], -90, 90)
+            elif action['pose_from'] != key[0]:
+                raise ValueError('定距航段或姿态引用无效')
+            number(action['interval_m'], .5, 100)
+            length = math.hypot(*offset(*adjacent[key]))
+            if not 0 < length <= 500 or length / action['interval_m'] > 250:
+                raise ValueError('定距航段长度或拍照数量无效')
+            segments[key] = action
+        else:
+            raise ValueError('吊舱动作类型无效')
+    if any('pose' not in action and action['pose_from'] not in singles for action in segments.values()):
+        raise ValueError('航段未配置引用的点位姿态')
+    return singles, segments
+
+
+def offset(origin, point):
+    lon = (point['lon'] - origin['lon'] + 180) % 360 - 180
+    return ((point['lat'] - origin['lat']) * 111195,
+            lon * 111195 * math.cos(math.radians(origin['lat'])))
+
+
+def errors(point, position):
+    height = position['height_m' if point['height_ref'] == 'HOME_RELATIVE' else 'msl_m']
+    return math.hypot(*offset(point, position)), abs(height - point['height_m'])
+
+
+def stopped(position):
+    return position['horizontal_speed'] <= .3 and position['vertical_speed'] <= .2
+
+
+class CameraLink:
+    def __init__(self, vehicle, directory):
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.process = subprocess.Popen(
+            ['/usr/bin/python3', '-u', str(Path(__file__).with_name('payload.py')),
+             vehicle['gimbal_prefix'], vehicle['camera_topic'], str(directory)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            if not self.executor.submit(self.process.stdout.readline).result(5):
+                raise RuntimeError('吊舱服务未启动')
+        except Exception:
+            self.close()
+            raise
+
+    def request(self, **request):
+        self.process.stdin.write(json.dumps(request) + '\n')
+        self.process.stdin.flush()
+        reply = json.loads(self.process.stdout.readline())
+        if 'error' in reply:
+            raise RuntimeError(reply['error'])
+        return reply['result']
+
+    def close(self):
+        self.process.terminate()
+        try:
+            self.process.wait(2)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.executor.shutdown()
+
+
+class Segment:
+    def __init__(self, mission, start, end, interval, pose):
+        self.mission, self.start, self.end, self.pose = mission, start, end, pose
+        self.interval, self.index = interval, 1
+        self.travel_m = 0.0
+        self.path = deque(maxlen=40)
+        self.pending = None
+        self.enabled = True
+
+    def prepare(self):
+        flight = self.mission.flight
+        north, east = offset(self.start, self.end)
+        heading = math.degrees(math.atan2(east, north)) % 360
+        flight.require(115, heading, 0, 0, 0)
+
+        def ready():
+            flight.guided()
+            attitude = flight.attitude()
+            pose = self.mission.pose(self.pose)
+            if not attitude or not pose or not pose['stable']:
+                return False
+            return abs((math.degrees(attitude['yaw']) - heading + 180) % 360 - 180) <= 3
+
+        flight.wait(ready, 12, '航段航向和云台稳定')
+
+    def track(self, position):
+        if self.path:
+            previous, _ = self.path[-1]
+            if position['sample'] == previous['sample']:
+                return
+            self.travel_m += math.hypot(*offset(previous, position))
+        self.path.append((position, self.travel_m))
+
+    def photo_context(self):
+        return dict(from_point=self.start['id'], to_point=self.end['id'], distance_m=self.index * self.interval)
+
+    def advance(self, position):
+        if not self.enabled:
+            return
+        self.track(position)
+        self.settle()
+        reached = int(self.travel_m / self.interval)
+        while self.index < reached:
+            self.mission.event('MISSED', **self.photo_context(), reason='累计里程跨过多个未拍间隔')
+            self.index += 1
+        pose = self.mission.pose(self.pose) if self.pending is None else None
+        if self.index == reached and pose and pose['stable']:
+            context = self.photo_context()
+            self.pending = (self.mission.capture(context, pose), context)
+            self.index += 1
+
+    def settle(self, wait=False):
+        if self.pending is None:
+            return
+        future, context = self.pending
+        if not wait and not future.done():
+            return
+        try:
+            photo = future.result(3)
+            position = self.mission.exposure_position(photo)
+            actual = next((distance for sample, distance in reversed(self.path) if sample == position), None)
+            self.mission.event('PHOTO', **context, **photo, exposure_position=position, exposure_distance_m=actual)
+        except Exception as error:
+            self.mission.event('MISSED', **context, reason=str(error))
+        self.pending = None
+
+    def close(self):
+        self.enabled = False
+        self.settle(wait=True)
+        while self.index <= int(self.travel_m / self.interval):
+            self.mission.event('MISSED', **self.photo_context(), reason='航段结束时仍未满足拍摄条件')
+            self.index += 1
+
+
+class Mission:
+    def __init__(self, pack, vehicle, port, directory, event, max_waypoints):
+        self.pack, self.vehicle, self.port, self.directory, self.write_event = pack, vehicle, port, directory, event
+        self.singles, self.segments = validate(pack, vehicle['device_id'], max_waypoints)
+        self.flight = self.camera = None
+        self.positions = deque(maxlen=40)
+        self.missed_photos = 0
+
+    def event(self, kind, **details):
+        if kind == 'MISSED':
+            self.missed_photos += 1
+        self.write_event(kind, **details)
+
+    def sample(self):
+        position = self.flight.position()
+        if position and (not self.positions or self.positions[-1]['sample'] != position['sample']):
+            self.positions.append(position)
+        return position
+
+    def exposure_position(self, photo):
+        if not self.positions:
+            return None
+        exposure = datetime.fromisoformat(photo['captured_at']).timestamp()
+        nearest = min(self.positions, key=lambda p: abs(p['received_at'] - exposure))
+        return nearest if abs(nearest['received_at'] - exposure) <= .3 else None
+
+    def pose(self, target):
+        attitude = self.flight.attitude()
+        if not attitude:
+            return None
+        future = self.camera.executor.submit(self.camera.request, op='pose', target=target, attitude=attitude)
+        return future.result(2)
+
+    def capture(self, context, pose):
+        capture_id = str(uuid5(UUID(self.pack['run_id']), json.dumps(context, sort_keys=True)))
+        self.event('SHUTTER', capture_id=capture_id, **context, position=self.sample())
+        return self.camera.executor.submit(self.camera.request, op='capture', capture_id=capture_id, pose=pose)
+
+    def target(self, point, segment, budget=None):
+        flight = self.flight
+        initial = flight.position() or flight.wait(flight.position, 3, '指点前定位')
+        if budget is None:
+            horizontal, vertical = errors(point, initial)
+            review = max(5, (max(horizontal / point['speed_mps'], vertical) + 3) * 1.2)
+            budget = dict(deadline=time.monotonic() + max(20, review * 3), review=review, attempts=0, fine=False)
+        sent, stable, stationary, last_sample = None, None, None, None
+        next_speed = point['speed_mps']
+        ack = None
+        while time.monotonic() < budget['deadline']:
+            flight.poll(.05)
+            flight.guided()
+            position = self.sample()
+            if not position:
+                stable = stationary = None
+                continue
+            now = time.monotonic()
+            horizontal, vertical = errors(point, position)
+            if sent is None:
+                if budget['attempts'] == 3:
+                    raise RuntimeError(f'{point["id"]} 指点次数耗尽')
+                before = (horizontal, vertical)
+                if segment and not budget['attempts']:
+                    segment.track(position)
+                flight.reposition(point, next_speed)
+                budget['attempts'] += 1
+                sent, ack, stable, stationary = time.monotonic(), None, None, None
+                self.event('REPOSITION', point=point['id'], attempt=budget['attempts'], speed_mps=next_speed)
+                continue
+            result = flight.acks.pop(192, None)
+            if result is not None:
+                ack = result
+                self.event('ACK', point=point['id'], result=result)
+                if result not in (0, 1, 5):
+                    raise RuntimeError(f'{point["id"]} 指点被拒绝 ({result})')
+            inner = horizontal <= .5 and vertical <= .5 and stopped(position)
+            if segment and not inner:
+                segment.advance(position)
+            if position['sample'] == last_sample:
+                continue
+            last_sample = position['sample']
+            stable = (stable or now) if inner else None
+            stationary = (stationary or now) if stopped(position) else None
+            if stable is not None and now - stable >= 1:
+                self.event('ARRIVED', point=point['id'], horizontal_error_m=horizontal, height_error_m=vertical)
+                return budget
+            approaching = any(old - new > .15 for old, new in zip(before, (horizontal, vertical)))
+            if ack in (None, 1) and now - sent >= 1 and not approaching and not inner and stationary and now - stationary >= 1:
+                self.event('ACK_TIMEOUT', point=point['id'])
+                sent = None
+            elif not inner and stationary and now - stationary >= 1 and now - sent >= budget['review']:
+                if horizontal <= 2 and vertical <= 1.5:
+                    if budget['fine']:
+                        raise RuntimeError(f'{point["id"]} 微调后仍在到点容差外')
+                    budget['fine'], next_speed = True, .5
+                    if segment:
+                        segment.close()
+                sent = None
+        raise RuntimeError(f'{point["id"]} 到点超时')
+
+    def photo_at(self, point, budget):
+        target = self.singles[point['id']]
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            self.flight.poll()
+            self.flight.guided()
+            pose = self.pose(target)
+            position = self.sample()
+            if not pose or not pose['stable'] or not position:
+                continue
+            horizontal, vertical = errors(point, position)
+            if horizontal > .5 or vertical > .5 or not stopped(position):
+                budget = self.target(point, None, budget)
+                continue
+            context = {'point': point['id']}
+            pending = self.capture(context, pose)
+            while not pending.done() and time.monotonic() < deadline:
+                self.flight.poll(.05)
+                self.sample()
+            photo = pending.result(.1)
+            self.event('PHOTO', **context, **photo, exposure_position=self.exposure_position(photo))
+            return
+        raise RuntimeError(f'{point["id"]} 云台或飞机未稳定')
+
+    def execute(self):
+        flight_config = self.pack['flight']
+        owns_flight = False
+        try:
+            self.flight = Flight(self.port, self.vehicle['sysid'])
+            if self.flight.armed() is not False:
+                raise RuntimeError('已有飞行任务或飞控状态未知')
+            self.camera = CameraLink(self.vehicle, self.directory)
+            self.event('ACCEPTED')
+            self.event('TAKEOFF')
+            owns_flight = True
+            self.flight.takeoff(flight_config['takeoff']['height_m'])
+            prior = None
+            for point in flight_config['points']:
+                segment = None
+                if prior and (action := self.segments.get((prior['id'], point['id']))):
+                        pose = action['pose'] if 'pose' in action else self.singles[action['pose_from']]
+                        segment = Segment(self, prior, point, action['interval_m'], pose)
+                try:
+                    if segment:
+                        segment.prepare()
+                    budget = self.target(point, segment)
+                finally:
+                    if segment:
+                        segment.close()
+                if point['id'] in self.singles:
+                    self.photo_at(point, budget)
+                until = time.monotonic() + point.get('hold_s', 0)
+                while time.monotonic() < until:
+                    self.flight.poll(.05)
+                    self.flight.guided()
+                prior = point
+            self.event('FINISHING', action=flight_config['finish'])
+            result = self.flight.finish(flight_config['finish'])
+            if self.missed_photos:
+                self.event('FAILED', reason=f'航段照片缺失 {self.missed_photos} 张', flight_result=result)
+            else:
+                self.event('SUCCEEDED', flight_result=result)
+        except Exception as error:
+            result = self.flight.mode() if self.flight else None
+            self.event('FAILURE', reason=str(error), mode=result)
+            if owns_flight and self.flight.mode() == 'GUIDED' and self.flight.armed():
+                try:
+                    result = self.flight.finish(flight_config.get('failure_finish', 'RTL'))
+                except Exception as finish_error:
+                    self.event('FINISH_FAILED', reason=str(finish_error))
+            self.event('FAILED', reason=str(error), flight_result=result)
+        finally:
+            if self.camera:
+                self.camera.close()
+            if self.flight:
+                self.flight.close()

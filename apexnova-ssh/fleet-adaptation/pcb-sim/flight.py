@@ -1,0 +1,143 @@
+"""Native ArduCopter SITL connection, separate from the VKFly serial link."""
+import math
+import os
+import time
+
+os.environ.setdefault('MAVLINK20', '1')
+from pymavlink import mavutil
+
+
+class Flight:
+    def __init__(self, port, system):
+        self.link = mavutil.mavlink_connection(f'tcp:127.0.0.1:{port}',
+                                               source_system=252, source_component=191)
+        self.system = system
+        self.samples = {}
+        self.acks = {}
+        self.heartbeat_at = 0
+        try:
+            self.wait(lambda: self.message('HEARTBEAT'), 5, '飞控心跳')
+            if self.message('HEARTBEAT').autopilot != 3:
+                raise RuntimeError('目标飞控类型无效')
+            for message, interval in ((33, 200000), (30, 100000), (245, 250000), (24, 500000)):
+                self.require(511, message, interval)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        self.link.close()
+
+    def poll(self, timeout=.1):
+        now = time.monotonic()
+        if now - self.heartbeat_at >= 1:
+            self.link.mav.heartbeat_send(6, 8, 0, 0, 4)
+            self.heartbeat_at = now
+        message = self.link.recv_match(blocking=True, timeout=timeout)
+        while message is not None:
+            if message.get_srcSystem() == self.system and message.get_srcComponent() == 1:
+                name = message.get_type()
+                now = time.monotonic()
+                if name == 'COMMAND_ACK':
+                    if message.target_system in (0, 252) and message.target_component in (0, 191):
+                        self.acks[message.command] = message.result
+                else:
+                    self.samples[name] = (now, message)
+                    if name == 'GLOBAL_POSITION_INT':
+                        self.position_received_at = time.time()
+            message = self.link.recv_match(blocking=False)
+
+    def message(self, name, max_age=3):
+        sample = self.samples.get(name)
+        if sample and time.monotonic() - sample[0] <= max_age:
+            return sample[1]
+        return None
+
+    def wait(self, predicate, seconds, description):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.poll()
+            result = predicate()
+            if result:
+                return result
+        raise RuntimeError(f'{description}超时')
+
+    def position(self):
+        pos = self.message('GLOBAL_POSITION_INT', .6)
+        gps = self.message('GPS_RAW_INT', 2)
+        if not pos or not gps or gps.fix_type < 3:
+            return None
+        return {
+            'sample': pos.time_boot_ms, 'received_at': self.position_received_at,
+            'lat': pos.lat / 1e7, 'lon': pos.lon / 1e7,
+            'height_m': pos.relative_alt / 1000, 'msl_m': pos.alt / 1000,
+            'horizontal_speed': math.hypot(pos.vx, pos.vy) / 100, 'vertical_speed': abs(pos.vz) / 100,
+        }
+
+    def attitude(self):
+        attitude = self.message('ATTITUDE', .35)
+        return dict(roll=attitude.roll, pitch=attitude.pitch, yaw=attitude.yaw) if attitude else None
+
+    def mode(self):
+        state = self.message('HEARTBEAT')
+        return mavutil.mode_string_v10(state) if state else None
+
+    def armed(self):
+        state = self.message('HEARTBEAT')
+        return bool(state.base_mode & 128) if state else None
+
+    def guided(self):
+        if self.mode() != 'GUIDED' or self.armed() is not True:
+            raise RuntimeError('飞控保护、失联或控制权丢失')
+
+    def send(self, command, *params):
+        self.acks.pop(command, None)
+        self.link.mav.command_long_send(self.system, 1, command, 0, *params, *([0] * (7 - len(params))))
+
+    def require(self, command, *params):
+        self.send(command, *params)
+        self.wait(lambda: command in self.acks, 1, f'指令 {command} ACK')
+        if self.acks.pop(command) != 0:
+            raise RuntimeError(f'飞控拒绝指令 {command}')
+
+    def takeoff(self, height):
+        self.wait(self.position, 6, '定位')
+        if self.armed() is not False:
+            raise RuntimeError('飞控已解锁或状态未知')
+        self.require(176, 1, 4)
+        self.wait(lambda: self.mode() == 'GUIDED', 4, '进入 GUIDED')
+        self.require(400, 1)
+        self.wait(self.armed, 4, '解锁')
+        self.require(22, 0, 0, 0, 0, 0, 0, height)
+
+        def airborne():
+            self.guided()
+            pos = self.position()
+            return pos and abs(pos['height_m'] - height) <= .5 and pos['vertical_speed'] <= .2
+
+        self.wait(airborne, max(25, height * 2), '起飞到高')
+
+    def reposition(self, point, speed):
+        self.guided()
+        self.require(178, 1, speed, -1)
+        self.acks.pop(192, None)
+        frame = 6 if point['height_ref'] == 'HOME_RELATIVE' else 5
+        self.link.mav.command_int_send(self.system, 1, frame, 192, 0, 0,
+                                       speed, 0, 0, math.nan,
+                                       round(point['lat'] * 1e7), round(point['lon'] * 1e7), point['height_m'])
+
+    def finish(self, action):
+        if action == 'HOLD':
+            self.guided()
+            return 'GUIDED_HOLD'
+        self.guided()
+        self.require(20 if action == 'RTL' else 21)
+        mode = 'RTL' if action == 'RTL' else 'LAND'
+        self.wait(lambda: self.mode() == mode or self.armed() is False, 6, f'进入 {mode}')
+
+        def landed():
+            state = self.message('EXTENDED_SYS_STATE')
+            return self.armed() is False and state and state.landed_state == 1
+
+        self.wait(landed, 180, f'{mode} 落地')
+        return f'{mode}_LANDED'

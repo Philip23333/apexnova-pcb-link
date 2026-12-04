@@ -1,0 +1,9 @@
+{
+  "layout": "split",
+  "order": ["small", "medium", "large"],
+  "fps": 20,
+  "follow_offset_per_scale_m": [-1.4, -1.8, 1.0],
+  "horizontal_fov_deg": 38,
+  "follow_gain": 0.15,
+  "track_gain": 0.15
+}

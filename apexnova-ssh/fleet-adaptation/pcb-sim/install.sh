@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=${DRONE_DEPLOY_ROOT:-/srv/apexnova/drone-sim}
+container=apexnova-drone-sim
+inside=/home/sim/ardupilot-gazebo
+target=$root/workspace/ardupilot-gazebo/pcb-sim
+device=${PCB_SIM_DEVICE:-SIM00000000000000001}
+sitl_port=${PCB_SIM_SITL_PORT:-5763}
+listen=${PCB_SIM_BIND:-127.0.0.1}
+docker exec "$container" "$inside/venv/bin/python" -c 'import pymavlink'
+docker exec "$container" /usr/bin/python3 -c 'from gz.transport13 import Node; from PIL import Image'
+install -d -m 700 "$target"
+if [[ ! -s "$target/token" ]]; then
+    (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(48))' > "$target/token")
+fi
+install -m 644 "$root"/pcb-sim/*.py "$target"
+if [[ ! -e "$target/config.json" ]]; then
+    install -m 644 "$root/pcb-sim/config.json" "$target/config.json"
+fi
+install -d "$HOME/.config/systemd/user"
+cat > "$HOME/.config/systemd/user/apexnova-pcb-sim.service" <<EOF
+[Unit]
+Description=PCB mission scheduler for ArduCopter SITL
+
+[Service]
+ExecStart=/usr/bin/docker exec -e GZ_PARTITION=stage-ardupilot-server-20261102 -e GZ_IP=127.0.0.1 $container $inside/venv/bin/python -u $inside/pcb-sim/server.py --runtime $inside/config/fleet/runtime.json --device $device --sitl-port $sitl_port --data $inside/pcb-sim/runs --token-file $inside/pcb-sim/token --host $listen
+Restart=always
+RestartSec=3
+ExecStop=/usr/bin/docker exec $container pkill -TERM -f ^$inside/venv/bin/python\\ -u\\ $inside/pcb-sim/server.py
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now apexnova-pcb-sim.service
+systemctl --user is-active apexnova-pcb-sim.service

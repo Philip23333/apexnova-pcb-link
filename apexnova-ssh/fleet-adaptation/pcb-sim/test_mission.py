@@ -1,0 +1,162 @@
+import unittest
+from concurrent.futures import Future
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from mission import Mission, Segment, validate
+
+
+class MissionWaypointLimitTest(unittest.TestCase):
+    def test_configured_waypoint_limit(self):
+        pack = dict(version=1, run_id=str(uuid4()), device_id='SIM1',
+                    flight=dict(takeoff=dict(height_m=8, height_ref='HOME_RELATIVE'), finish='LAND'),
+                    payload=dict(yaw_ref='TRUE_NORTH', pitch_convention='DOWN_POSITIVE', actions=[]))
+        points = [dict(id=f'P{index}', lat=22, lon=108, height_m=8,
+                       height_ref='HOME_RELATIVE', speed_mps=2) for index in range(101)]
+        for count, limit in ((1, 1), (80, 80), (100, 100)):
+            with self.subTest(count=count, limit=limit):
+                pack['flight']['points'] = points[:count]
+                self.assertEqual(validate(pack, 'SIM1', limit), ({}, {}))
+        for count, limit in ((0, 100), (81, 80), (101, 100)):
+            with self.subTest(count=count, limit=limit):
+                pack['flight']['points'] = points[:count]
+                with self.assertRaisesRegex(ValueError, f'航点数量须在 1 至 {limit} 之间'):
+                    validate(pack, 'SIM1', limit)
+
+
+class SegmentDistanceTest(unittest.TestCase):
+    def setUp(self):
+        self.mission = Mock()
+        self.mission.pose.return_value = {'stable': True}
+        self.mission.capture.side_effect = self.capture
+        self.segment = Segment(self.mission, dict(id='B', lat=0, lon=0),
+                               dict(id='C', lat=50 / 111195, lon=0), 10, {})
+        self.segment.track(self.position(0, 0))
+
+    @staticmethod
+    def position(sample, north):
+        return dict(sample=sample, lat=north / 111195, lon=0)
+
+    @staticmethod
+    def capture(_context, _pose):
+        future = Future()
+        future.set_result({})
+        return future
+
+    def test_crossed_interval_triggers_and_carries_over_extra_distance(self):
+        trigger = self.position(2, 10.8)
+        self.mission.exposure_position.return_value = trigger
+        self.segment.advance(self.position(1, 9.9))
+        self.segment.advance(trigger)
+        self.segment.advance(trigger)
+        self.assertEqual(self.mission.capture.call_count, 1)
+        self.assertAlmostEqual(self.mission.event.call_args.kwargs['exposure_distance_m'], 10.8)
+
+        # The aircraft turns back. Its odometer reaches 20.3 m although it is 1.3 m from B.
+        self.segment.advance(self.position(3, 1.3))
+        self.segment.close()
+        self.assertEqual([call.args[0]['distance_m'] for call in self.mission.capture.call_args_list], [10, 20])
+        self.assertEqual([call.args[0] for call in self.mission.event.call_args_list], ['PHOTO', 'PHOTO'])
+
+    def test_multiple_crossings_do_not_reuse_one_image(self):
+        self.segment.advance(self.position(1, 31))
+        self.segment.close()
+        self.assertEqual([call.args[0]['distance_m'] for call in self.mission.capture.call_args_list], [30])
+        self.assertEqual([(call.args[0], call.kwargs['distance_m']) for call in self.mission.event.call_args_list],
+                         [('MISSED', 10), ('MISSED', 20), ('PHOTO', 30)])
+
+    def test_unstable_pose_defers_shutter_and_keeps_only_latest_interval(self):
+        self.mission.pose.return_value = {'stable': False}
+        self.segment.advance(self.position(1, 11))
+        self.mission.capture.assert_not_called()
+        self.mission.pose.return_value = {'stable': True}
+        self.segment.advance(self.position(2, 13))
+        self.mission.capture.assert_called_once()
+        self.mission.pose.return_value = {'stable': False}
+        self.segment.advance(self.position(3, 21))
+        self.segment.close()
+        self.assertEqual([(call.args[0], call.kwargs['distance_m']) for call in self.mission.event.call_args_list],
+                         [('PHOTO', 10), ('MISSED', 20)])
+
+
+class ReplayFlight:
+    def __init__(self, mode):
+        self.mode = mode
+        self.now = 0
+        self.sent = []
+        self.acks = {}
+
+    def poll(self, _timeout):
+        self.now += .2
+
+    def guided(self):
+        pass
+
+    def reposition(self, _point, speed):
+        self.sent.append((self.now, speed))
+        if self.mode != 'ack_lost':
+            self.acks[192] = 0
+
+    def wait(self, predicate, _timeout, _description):
+        return predicate()
+
+    def position(self):
+        elapsed = self.now - self.sent[-1][0] if self.sent else 0
+        if self.mode == 'dropout' and 0 < elapsed < 3:
+            return None
+        if self.mode == 'ack_lost':
+            error = max(0, 3 - elapsed)
+        elif self.mode == 'fine':
+            error = 1 if len(self.sent) <= 1 else 0
+        elif self.mode == 'retry':
+            error = 3 if len(self.sent) <= 1 else 0
+        elif self.mode == 'timeout':
+            error = 3
+        else:
+            error = 0
+        return dict(sample=round(self.now * 1000), lat=22 + error / 111195, lon=108,
+                    height_m=8, horizontal_speed=1 if self.mode == 'ack_lost' and error else 0,
+                    vertical_speed=0)
+
+
+class MissionTargetTest(unittest.TestCase):
+    def run_target(self, scenario):
+        flight = ReplayFlight(scenario)
+        mission = Mission.__new__(Mission)
+        mission.flight = flight
+        mission.sample = flight.position
+        events = []
+        mission.event = lambda kind, **payload: events.append((kind, payload))
+        point = dict(id='B', lat=22, lon=108, height_m=8, height_ref='HOME_RELATIVE', speed_mps=2)
+        with patch('mission.time.monotonic', side_effect=lambda: flight.now):
+            result = mission.target(point, None)
+        return flight, result, events
+
+    def test_missing_ack_with_progress_does_not_resend(self):
+        flight, result, events = self.run_target('ack_lost')
+        self.assertEqual(result['attempts'], 1)
+        self.assertEqual(events[-1][0], 'ARRIVED')
+        self.assertGreaterEqual(flight.now, 4)
+
+    def test_inner_outer_band_uses_low_speed(self):
+        flight, result, _ = self.run_target('fine')
+        self.assertTrue(result['fine'])
+        self.assertEqual([speed for _, speed in flight.sent], [2, .5])
+
+    def test_outside_band_resends_at_cruise_speed(self):
+        flight, result, _ = self.run_target('retry')
+        self.assertFalse(result['fine'])
+        self.assertEqual([speed for _, speed in flight.sent], [2, 2])
+
+    def test_position_gap_restarts_stability_window(self):
+        flight, result, _ = self.run_target('dropout')
+        self.assertEqual(result['attempts'], 1)
+        self.assertGreaterEqual(flight.now, flight.sent[0][0] + 4)
+
+    def test_attempts_are_bounded(self):
+        with self.assertRaisesRegex(RuntimeError, '指点次数耗尽'):
+            self.run_target('timeout')
+
+
+if __name__ == '__main__':
+    unittest.main()

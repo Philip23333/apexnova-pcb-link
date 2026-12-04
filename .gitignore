@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+.env
+*.pem
+*.key
+/apexnova-ssh/fleet-adaptation/pcb-sim/token
+/apexnova-ssh/fleet-adaptation/pcb-sim/runs/
+/apexnova-ssh/fleet-adaptation/platform-camera/camera-config.json
+/apexnova-ssh/fleet-adaptation/platform-camera/device-media-config.json
+/apexnova-ssh/fleet-adaptation/vkfly-sitl-adapter/config.json
+/apexnova-ssh/fleet-adaptation/workspace/ardupilot-gazebo/pcb-sim/
+/apexnova-ssh/fleet-adaptation/workspace/ardupilot-gazebo/config/fleet/

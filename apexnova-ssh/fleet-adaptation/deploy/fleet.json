@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "mode": "fleet",
+  "single_vehicle": "medium",
+  "simulation": {"physics_hz": 400, "control_hz": 200, "real_time_factor": 1.0},
+  "home": {"latitude": 22.7705969, "longitude": 108.3715888, "altitude_m": 88},
+  "profiles": {
+    "small": {"scale": 1.0, "color": [0.12, 0.65, 0.95, 1]},
+    "medium": {"scale": 1.8, "color": [0.15, 0.8, 0.35, 1]},
+    "large": {"scale": 2.6, "color": [0.95, 0.45, 0.08, 1]}
+  },
+  "camera": {
+    "source": {"width": 1920, "height": 1080, "fps": 15},
+    "photo": {"width": 1920, "height": 1080, "jpeg_quality": 2},
+    "recording": {"width": 1280, "height": 720, "fps": 15, "crf": 20},
+    "stream": {"width": 640, "height": 360, "fps": 15, "bitrate_kbps": 1200}
+  },
+  "vehicles": [
+    {"name": "medium", "type": "medium", "enabled": true, "device_id": "SIM00000000000000001", "instance": 0, "sysid": 1, "model_name": "iris_with_gimbal", "position_m": [0, 0], "wildseed_position_m": [2, 39], "yaw_deg": 90},
+    {"name": "small", "type": "small", "enabled": true, "device_id": "SIM00000000000000002", "instance": 1, "sysid": 2, "model_name": "iris_small", "position_m": [-6, 0], "yaw_deg": 90},
+    {"name": "large", "type": "large", "enabled": true, "device_id": "SIM00000000000000003", "instance": 2, "sysid": 3, "model_name": "iris_large", "position_m": [6, 0], "yaw_deg": 90}
+  ]
+}
