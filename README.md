@@ -9,3 +9,93 @@ PCB 调度服务接收平台提交的 mission_pack，结合飞控遥测判断到
 - [VKFly 消息和命令定义](资料/VKFly_doc/)
 
 部署脚本面向已有的 ArduPilot SITL、Gazebo Harmonic 和 Docker 仿真环境。飞控适配需要原环境的基础适配模块、MAVLink 编解码模块及 Node.js 依赖。PCB 服务使用仿真环境的 Python、pymavlink、Gazebo Python 绑定和 Pillow。平台、媒体和中继配置由部署环境提供，观测页由 PCB 侧单独安装。
+
+## 任务包 `mission_pack`
+
+平台 API 将任务作为 JSON 提交到 PCB 的 `POST /runs`，请求体顶层为 `{"mission_pack": {...}}`。请求携带 `Content-Type: application/json` 和 `Authorization: Bearer <token>`，请求体最大 128 KiB。使用 `GET /device` 查询当前 PCB 绑定的设备 ID 和起飞原点。
+
+| 任务包字段 | 类型 | 定义 |
+| --- | --- | --- |
+| `version` | 整数 | 必填，当前为 `1`。 |
+| `run_id` | 字符串 | 必填，使用带连字符的小写 UUID。每次新执行使用新 ID。同一 ID 重交相同任务包会返回已有记录，提交不同任务包会收到 HTTP 409。 |
+| `device_id` | 字符串 | 必填，须与当前 PCB 绑定的仿真设备 ID 一致。 |
+| `flight` | 对象 | 必填，定义起飞、有序航点和收尾动作。 |
+| `payload` | 对象 | 必填，定义云台角度基准和拍照动作。 |
+
+### 飞行部分 `flight`
+
+| 字段 | 类型 | 定义 |
+| --- | --- | --- |
+| `takeoff.height_m` | 数值 | 必填，起飞目标高度，2～50 m。 |
+| `takeoff.height_ref` | 字符串 | 必填，固定为 `HOME_RELATIVE`，表示相对飞控 Home 的高度。 |
+| `points` | 数组 | 必填，按飞行顺序排列。至少 1 个航点，上限由 PCB 的 `config.json` 中的 `max_waypoints` 决定，默认 100。 |
+| `points[].id` | 字符串 | 必填，同一任务内唯一，长度为 1～32 个字符。 |
+| `points[].lat`、`points[].lon` | 数值 | 必填，WGS84 经纬度，单位为十进制度。纬度为 −89.99～89.99，经度为 −180～180。 |
+| `points[].height_ref`、`points[].height_m` | 字符串、数值 | 必填。`HOME_RELATIVE` 表示相对 Home 高度，范围 2～50 m。`MSL` 表示海拔高度，范围 −400～5000 m。 |
+| `points[].speed_mps` | 数值 | 必填，指点飞行速度，0.3～8 m/s。 |
+| `points[].hold_s` | 数值 | 可选，默认 `0`。到点和点位拍照动作之后的停留时间，0～32767 秒。 |
+| `finish` | 字符串 | 必填，正常收尾动作。`RTL` 返航、`HOLD` 悬停、`LAND` 原地降落。 |
+| `failure_finish` | 字符串 | 可选，异常时的收尾动作，可选值同 `finish`，默认 `RTL`。 |
+
+### 吊舱部分 `payload`
+
+| 字段 | 类型 | 定义 |
+| --- | --- | --- |
+| `yaw_ref` | 字符串 | 必填，固定为 `TRUE_NORTH`。航向角以真北为 0°，顺时针增加，范围 0～360°。 |
+| `pitch_convention` | 字符串 | 必填，固定为 `DOWN_POSITIVE`。俯仰角以水平为 0°，向下为正，范围 −90～90°。 |
+| `actions` | 数组 | 必填，可传空数组。PCB 根据点位和航段与飞行顺序关联动作。 |
+
+| 动作 `type` | 字段 | 执行方式 |
+| --- | --- | --- |
+| `SINGLE` | `at`、`yaw_deg`、`pitch_deg` | `at` 是航点 ID。同一航点最多配置一个单拍动作。PCB 确认到点和云台稳定后触发。 |
+| `DISTANCE` | `from`、`to`、`interval_m`、`pose` 或 `pose_from` | `from` 和 `to` 须对应飞行顺序中的两个相邻航点，同一航段最多配置一个定距动作。PCB 在飞行途中按累计水平里程触发，间隔为 0.5～100 m。 |
+
+定距航段的两点水平距离须大于 0 m、至多 500 m，且水平距离除以拍照间隔的比值须不超过 250。使用 `pose` 时，传入带 `yaw_deg` 和 `pitch_deg` 的对象。使用 `pose_from` 时，填写 `from` 对应的起点 ID，并为该起点配置 `SINGLE` 动作，PCB 会复用其云台角度。
+
+### A → B → C 请求示例
+
+无人机在 A 起飞至相对 Home 20 m。B 点以真北航向角 50°、下视 45° 单拍，B → C 飞行途中复用 B 点云台角度，每累计 2 m 触发拍照。C 点以真北航向角 40°、下视 45° 单拍，随后返航。联调时按仿真场景替换坐标和设备 ID。
+
+~~~json
+{
+  "mission_pack": {
+    "version": 1,
+    "run_id": "6c5be7fe-ec12-4aa6-b3bb-f0880d1d08f3",
+    "device_id": "SIM00000000000000001",
+    "flight": {
+      "takeoff": { "height_m": 20, "height_ref": "HOME_RELATIVE" },
+      "points": [
+        {
+          "id": "B",
+          "lat": 22.7706869,
+          "lon": 108.3715888,
+          "height_ref": "HOME_RELATIVE",
+          "height_m": 20,
+          "speed_mps": 2
+        },
+        {
+          "id": "C",
+          "lat": 22.7707869,
+          "lon": 108.3715888,
+          "height_ref": "HOME_RELATIVE",
+          "height_m": 20,
+          "speed_mps": 2
+        }
+      ],
+      "finish": "RTL",
+      "failure_finish": "RTL"
+    },
+    "payload": {
+      "yaw_ref": "TRUE_NORTH",
+      "pitch_convention": "DOWN_POSITIVE",
+      "actions": [
+        { "type": "SINGLE", "at": "B", "yaw_deg": 50, "pitch_deg": 45 },
+        { "type": "DISTANCE", "from": "B", "to": "C", "interval_m": 2, "pose_from": "B" },
+        { "type": "SINGLE", "at": "C", "yaw_deg": 40, "pitch_deg": 45 }
+      ]
+    }
+  }
+}
+~~~
+
+提交成功后，PCB 返回运行记录。使用 `GET /runs/{run_id}` 查询状态、事件和成片清单，通过 `GET /runs/{run_id}/photos/{capture_id}` 获取照片。
