@@ -8,7 +8,10 @@ from arrival import DEFAULT_CONFIG, load_config
 
 def load_service(args):
     max_waypoints, arrival = load_config(args.config)
-    defaults = json.loads(DEFAULT_CONFIG.read_text(encoding='utf-8-sig'))
+    defaults_file = DEFAULT_CONFIG.with_name('config.defaults.json')
+    if not defaults_file.is_file():
+        defaults_file = DEFAULT_CONFIG
+    defaults = json.loads(defaults_file.read_text(encoding='utf-8-sig'))
     config = json.loads(args.config.read_text(encoding='utf-8-sig'))
 
     def section(name):

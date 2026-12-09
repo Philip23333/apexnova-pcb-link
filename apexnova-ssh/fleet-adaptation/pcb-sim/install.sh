@@ -23,25 +23,9 @@ install -d -m 700 "$target"
 if [[ ! -s "$target/token" ]]; then
     (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(48))' > "$target/token")
 fi
+install -m 644 "$root/pcb-sim/config.json" "$target/config.defaults.json"
 if [[ ! -e "$target/config.json" ]]; then
-    install -m 644 "$root/pcb-sim/config.json" "$target/config.json"
-else
-    python3 - "$root/pcb-sim/config.json" "$target/config.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-from tempfile import NamedTemporaryFile
-
-template, target = map(Path, sys.argv[1:])
-current = json.loads(target.read_text(encoding='utf-8-sig'))
-defaults = json.loads(template.read_text(encoding='utf-8'))
-if any(section not in current for section in ('service', 'flight', 'gimbal', 'arrival')):
-    defaults.update(current)
-    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=target.parent, delete=False) as output:
-        json.dump(defaults, output, ensure_ascii=False, indent=2)
-        output.write('\n')
-    Path(output.name).replace(target)
-PY
+    install -m 644 "$target/config.defaults.json" "$target/config.json"
 fi
 install -m 644 "$root"/pcb-sim/*.py "$target"
 install -d "$HOME/.config/systemd/user"
@@ -59,5 +43,6 @@ ExecStop=/usr/bin/docker exec $container pkill -TERM -f ^$inside/venv/bin/python
 WantedBy=default.target
 EOF
 systemctl --user daemon-reload
-systemctl --user enable --now apexnova-pcb-sim.service
+systemctl --user enable apexnova-pcb-sim.service
+systemctl --user restart apexnova-pcb-sim.service
 systemctl --user is-active apexnova-pcb-sim.service
