@@ -51,6 +51,10 @@ def load_service(args):
     if logging['upload_url'] and (not logging['upload_url'].startswith(('http://', 'https://'))
                                   or not logging['auth_device_id']):
         raise ValueError('PCB 日志上传须配置 HTTP(S) 地址和设备认证 ID')
+    if logging['sitl_telemetry_port'] is not None:
+        if flight['mode'] != 'simulation':
+            raise ValueError('被动 SITL 日志入口仅用于仿真飞行')
+        port(logging['sitl_telemetry_port'], 'logging.sitl_telemetry_port')
     logging['spool'] = directory / logging['spool']
     logging['device_token_file'] = directory / logging['device_token_file']
 

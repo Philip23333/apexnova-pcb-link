@@ -1,4 +1,5 @@
 """Native ArduCopter SITL connection, separate from the VKFly serial link."""
+import logging
 import math
 import os
 import time
@@ -22,11 +23,9 @@ class Flight:
         self.link = mavutil.mavlink_connection(f'tcp:127.0.0.1:{port}',
                                                source_system=252, source_component=191)
         self.system = system
-        self.journal, self.run_id = journal, run_id
-        self.link_state = None
-        self.flight_state = {}
-        if journal:
-            self.link.mav.set_send_callback(self.log_message, 'TX')
+        self.log = MavlinkLog(system, journal, run_id) if journal else None
+        if self.log:
+            self.link.mav.set_send_callback(self.log.record, 'TX')
         self.heartbeat_max_age = heartbeat_max_age
         self.samples = {}
         self.acks = {}
@@ -51,8 +50,8 @@ class Flight:
             self.heartbeat_at = now
         message = self.link.recv_match(blocking=True, timeout=timeout)
         while message is not None:
-            if self.journal:
-                self.log_message(message, 'RX')
+            if self.log:
+                self.log.record(message, 'RX')
             if message.get_srcSystem() == self.system and message.get_srcComponent() == 1:
                 name = message.get_type()
                 now = time.monotonic()
@@ -64,39 +63,8 @@ class Flight:
                     if name == 'GLOBAL_POSITION_INT':
                         self.position_received_at = time.time()
             message = self.link.recv_match(blocking=False)
-        if self.journal:
-            alive = self.heartbeat() is not None
-            if self.link_state != alive:
-                if self.link_state is not None or alive:
-                    self.journal.record('sitl', 'HEARTBEAT_RESTORED' if alive else 'HEARTBEAT_TIMEOUT', 'LOCAL',
-                                        {'available': alive}, execution_id=self.run_id)
-                self.link_state = alive
-
-    def log_message(self, message, direction):
-        name = message.get_type()
-        data = {key: log_value(value) for key, value in message.to_dict().items()}
-        sysid, compid = message.get_srcSystem(), message.get_srcComponent()
-        msgid = message.get_msgId()
-        instance = getattr(message, 'gps_id', None)
-        data.update(message_id=msgid, system_id=sysid, component_id=compid, instance=instance)
-        raw = message.get_msgbuf()
-        kind = 'DIAGNOSTIC' if name in ('BAD_DATA', 'UNKNOWN') or name.startswith('UNKNOWN_') else 'TELEMETRY'
-        group = (direction, sysid, compid, msgid, instance, name)
-        if name in ('COMMAND_LONG', 'COMMAND_INT', 'COMMAND_ACK', 'STATUSTEXT'):
-            kind, group = name, None
-        if direction == 'RX' and sysid == self.system and compid == 1:
-            state = None
-            if name == 'HEARTBEAT':
-                state = (message.custom_mode, bool(message.base_mode & 128))
-            elif name == 'GPS_RAW_INT':
-                state = message.fix_type
-            if state is not None and self.flight_state.get(name) != state:
-                self.journal.record('sitl', name + '_CHANGE', direction, dict(data, previous=self.flight_state.get(name)),
-                                    execution_id=self.run_id, raw=raw)
-                self.flight_state[name] = state
-        if kind == 'DIAGNOSTIC':
-            data.pop('data', None)
-        self.journal.record('sitl', kind, direction, data, execution_id=self.run_id, raw=raw, group=group)
+        if self.log:
+            self.log.heartbeat(self.heartbeat() is not None)
 
     def message(self, name, max_age=3):
         sample = self.samples.get(name)
@@ -195,3 +163,69 @@ class Flight:
 
         self.wait(landed, 180, f'{mode} 落地')
         return f'{mode}_LANDED'
+
+
+class MavlinkLog:
+    def __init__(self, system, journal, run_id=None):
+        self.system, self.journal, self.run_id = system, journal, run_id
+        self.link_state = None
+        self.flight_state = {}
+
+    def heartbeat(self, alive):
+        if self.link_state == alive:
+            return
+        if self.link_state is not None or alive:
+            kind = 'HEARTBEAT_RESTORED' if alive else 'HEARTBEAT_TIMEOUT'
+            self.journal.record('sitl', kind, 'LOCAL', {'available': alive}, execution_id=self.run_id)
+        self.link_state = alive
+
+    def record(self, message, direction):
+        name = message.get_type()
+        data = {key: log_value(value) for key, value in message.to_dict().items()}
+        sysid, compid = message.get_srcSystem(), message.get_srcComponent()
+        msgid = message.get_msgId()
+        instance = getattr(message, 'gps_id', None)
+        data.update(message_id=msgid, system_id=sysid, component_id=compid, instance=instance)
+        raw = message.get_msgbuf()
+        kind = 'DIAGNOSTIC' if name in ('BAD_DATA', 'UNKNOWN') or name.startswith('UNKNOWN_') else 'TELEMETRY'
+        group = (direction, sysid, compid, msgid, instance, name)
+        if name in ('COMMAND_LONG', 'COMMAND_INT', 'COMMAND_ACK', 'STATUSTEXT'):
+            kind, group = name, None
+        if direction == 'RX' and sysid == self.system and compid == 1:
+            state = None
+            if name == 'HEARTBEAT':
+                state = (message.custom_mode, bool(message.base_mode & 128))
+            elif name == 'GPS_RAW_INT':
+                state = message.fix_type
+            if state is not None and self.flight_state.get(name) != state:
+                self.journal.record('sitl', name + '_CHANGE', direction, dict(data, previous=self.flight_state.get(name)),
+                                    execution_id=self.run_id, raw=raw)
+                self.flight_state[name] = state
+        if kind == 'DIAGNOSTIC':
+            data.pop('data', None)
+        self.journal.record('sitl', kind, direction, data, execution_id=self.run_id, raw=raw, group=group)
+
+
+
+def observe_sitl(port, system, max_age, journal, idle):
+    """Read mirrored SITL datagrams without issuing commands or heartbeats."""
+    link = mavutil.mavlink_connection(f'udpin:127.0.0.1:{port}', robust_parsing=True)
+    log = MavlinkLog(system, journal)
+    last_heartbeat = 0.0
+    try:
+        while not journal.stopping:
+            message = link.recv_match(blocking=True, timeout=.3)
+            if not idle():
+                last_heartbeat = 0.0
+                log.link_state = None
+                continue
+            if message is not None:
+                log.record(message, 'RX')
+                if (message.get_type() == 'HEARTBEAT' and message.get_srcSystem() == system
+                        and message.get_srcComponent() == 1):
+                    last_heartbeat = time.monotonic()
+            log.heartbeat(time.monotonic() - last_heartbeat <= max_age)
+    except OSError:
+        logging.getLogger(__name__).exception('被动 SITL 日志连接已断开')
+    finally:
+        link.close()

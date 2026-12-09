@@ -238,6 +238,11 @@ def main():
     journal = PcbLog(settings.vehicle['device_id'], settings.logging['spool'], settings.logging)
     try:
         registry = build_registry(settings, journal)
+        if (telemetry_port := settings.logging['sitl_telemetry_port']) is not None:
+            from flight import observe_sitl
+            threading.Thread(target=observe_sitl, args=(telemetry_port, settings.vehicle['sysid'],
+                             settings.flight['heartbeat_max_age_s'], journal, lambda: registry.active is None),
+                             daemon=True).start()
         ThreadingHTTPServer((settings.host, settings.port), handler(registry, token)).serve_forever()
     finally:
         journal.close()

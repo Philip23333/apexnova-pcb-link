@@ -46,6 +46,7 @@
   "logging": {
     "spool": "pcb-logs",
     "window_ms": 1000,
+    "sitl_telemetry_port": null,
     "queue_limit": 4096,
     "max_spool_bytes": 67108864,
     "batch_size": 100,
