@@ -87,10 +87,6 @@ def errors(point, position):
     return math.hypot(*offset(point, position)), abs(height - point['height_m'])
 
 
-def stopped(position):
-    return position['horizontal_speed'] <= .3 and position['vertical_speed'] <= .2
-
-
 class CameraLink:
     def __init__(self, vehicle, directory):
         self.executor = ThreadPoolExecutor(max_workers=1)
@@ -198,9 +194,10 @@ class Segment:
 
 
 class Mission:
-    def __init__(self, pack, vehicle, port, directory, event, max_waypoints):
+    def __init__(self, pack, vehicle, port, directory, event, max_waypoints, arrival):
         self.pack, self.vehicle, self.port, self.directory, self.write_event = pack, vehicle, port, directory, event
         self.singles, self.segments = validate(pack, vehicle['device_id'], max_waypoints)
+        self.arrival = arrival
         self.flight = self.camera = None
         self.positions = deque(maxlen=40)
         self.missed_photos = 0
@@ -237,11 +234,13 @@ class Mission:
 
     def target(self, point, segment, budget=None):
         flight = self.flight
+        arrival = self.arrival
         initial = flight.position() or flight.wait(flight.position, 3, '指点前定位')
         if budget is None:
             horizontal, vertical = errors(point, initial)
-            review = max(5, (max(horizontal / point['speed_mps'], vertical) + 3) * 1.2)
-            budget = dict(deadline=time.monotonic() + max(20, review * 3), review=review, attempts=0, fine=False)
+            review = max(5, arrival.stable_s + 1, (max(horizontal / point['speed_mps'], vertical) + 3) * 1.2)
+            budget = dict(deadline=time.monotonic() + max(20, review * arrival.max_attempts),
+                          review=review, attempts=0, fine_adjustments=0)
         sent, stable, stationary, last_sample = None, None, None, None
         next_speed = point['speed_mps']
         ack = None
@@ -255,7 +254,7 @@ class Mission:
             now = time.monotonic()
             horizontal, vertical = errors(point, position)
             if sent is None:
-                if budget['attempts'] == 3:
+                if budget['attempts'] >= arrival.max_attempts:
                     raise RuntimeError(f'{point["id"]} 指点次数耗尽')
                 before = (horizontal, vertical)
                 if segment and not budget['attempts']:
@@ -271,27 +270,31 @@ class Mission:
                 self.event('ACK', point=point['id'], result=result)
                 if result not in (0, 1, 5):
                     raise RuntimeError(f'{point["id"]} 指点被拒绝 ({result})')
-            inner = horizontal <= .5 and vertical <= .5 and stopped(position)
+            stopped = arrival.stopped(position)
+            inner = arrival.within_inner(horizontal, vertical) and stopped
             if segment and not inner:
                 segment.advance(position)
             if position['sample'] == last_sample:
                 continue
             last_sample = position['sample']
             stable = (stable or now) if inner else None
-            stationary = (stationary or now) if stopped(position) else None
-            if stable is not None and now - stable >= 1:
+            stationary = (stationary or now) if stopped else None
+            if stable is not None and now - stable >= arrival.stable_s:
                 self.event('ARRIVED', point=point['id'], horizontal_error_m=horizontal, height_error_m=vertical)
                 return budget
             approaching = any(old - new > .15 for old, new in zip(before, (horizontal, vertical)))
-            if ack in (None, 1) and now - sent >= 1 and not approaching and not inner and stationary and now - stationary >= 1:
+            if inner or stationary is None or now - stationary < arrival.stable_s:
+                continue
+            if ack in (None, 1) and now - sent >= 1 and not approaching:
                 self.event('ACK_TIMEOUT', point=point['id'])
                 sent = None
-            elif not inner and stationary and now - stationary >= 1 and now - sent >= budget['review']:
-                if horizontal <= 2 and vertical <= 1.5:
-                    if budget['fine']:
+            elif now - sent >= budget['review']:
+                if arrival.within_outer(horizontal, vertical):
+                    if budget['fine_adjustments'] >= arrival.max_fine_adjustments:
                         raise RuntimeError(f'{point["id"]} 微调后仍在到点容差外')
-                    budget['fine'], next_speed = True, .5
-                    if segment:
+                    budget['fine_adjustments'] += 1
+                    next_speed = arrival.fine_speed_mps
+                    if segment and segment.enabled:
                         segment.close()
                 sent = None
         raise RuntimeError(f'{point["id"]} 到点超时')
@@ -307,7 +310,7 @@ class Mission:
             if not pose or not pose['stable'] or not position:
                 continue
             horizontal, vertical = errors(point, position)
-            if horizontal > .5 or vertical > .5 or not stopped(position):
+            if not (self.arrival.within_inner(horizontal, vertical) and self.arrival.stopped(position)):
                 budget = self.target(point, None, budget)
                 continue
             context = {'point': point['id']}

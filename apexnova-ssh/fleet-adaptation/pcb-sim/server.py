@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from arrival import DEFAULT_CONFIG, load_config
 from mission import Mission, validate
 
 
@@ -17,9 +18,10 @@ TERMINAL = {'SUCCEEDED', 'FAILED'}
 
 
 class Registry:
-    def __init__(self, vehicle, port, root, max_waypoints):
+    def __init__(self, vehicle, port, root, max_waypoints, arrival):
         self.vehicle, self.port, self.root = vehicle, port, root
         self.max_waypoints = max_waypoints
+        self.arrival = arrival
         self.lock = threading.RLock()
         self.runs = {}
         self.active = None
@@ -63,7 +65,8 @@ class Registry:
             def execute():
                 try:
                     Mission(pack, self.vehicle, self.port, directory,
-                            lambda kind, **details: self.event(run_id, kind, **details), self.max_waypoints).execute()
+                            lambda kind, **details: self.event(run_id, kind, **details),
+                            self.max_waypoints, self.arrival).execute()
                 finally:
                     with self.lock:
                         self.active = None
@@ -144,13 +147,14 @@ def main():
     parser.add_argument('--sitl-port', type=int, required=True)
     parser.add_argument('--data', type=Path, required=True)
     parser.add_argument('--token-file', type=Path, required=True)
-    parser.add_argument('--config', type=Path, default=Path(__file__).with_name('config.json'))
+    parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=9491)
     args = parser.parse_args()
-    max_waypoints = json.loads(args.config.read_text(encoding='utf-8'))['max_waypoints']
-    if type(max_waypoints) is not int or not 1 <= max_waypoints <= 100:
-        parser.error('max_waypoints 须为 1 至 100 之间的整数')
+    try:
+        max_waypoints, arrival = load_config(args.config)
+    except (OSError, KeyError, ValueError) as error:
+        parser.error(f'{args.config}: {error}')
     os.umask(0o077)
     token = args.token_file.read_bytes().strip()
     if len(token) < 32:
@@ -158,7 +162,7 @@ def main():
     vehicle = next(v for v in json.loads(args.runtime.read_text())['vehicles'] if v['device_id'] == args.device)
     if not args.device.startswith('SIM') or args.sitl_port == vehicle['sitl_port']:
         raise ValueError('任务通道仅允许接入独立的仿真端点')
-    registry = Registry(vehicle, args.sitl_port, args.data, max_waypoints)
+    registry = Registry(vehicle, args.sitl_port, args.data, max_waypoints, arrival)
     ThreadingHTTPServer((args.host, args.port), handler(registry, token)).serve_forever()
 
 

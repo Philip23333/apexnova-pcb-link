@@ -1,8 +1,12 @@
+import json
 import unittest
 from concurrent.futures import Future
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from arrival import DEFAULT_CONFIG, load_config
 from mission import Mission, Segment, validate
 
 
@@ -120,10 +124,11 @@ class ReplayFlight:
 
 
 class MissionTargetTest(unittest.TestCase):
-    def run_target(self, scenario):
+    def run_target(self, scenario, arrival=None):
         flight = ReplayFlight(scenario)
         mission = Mission.__new__(Mission)
         mission.flight = flight
+        mission.arrival = arrival or load_config(DEFAULT_CONFIG)[1]
         mission.sample = flight.position
         events = []
         mission.event = lambda kind, **payload: events.append((kind, payload))
@@ -140,12 +145,12 @@ class MissionTargetTest(unittest.TestCase):
 
     def test_inner_outer_band_uses_low_speed(self):
         flight, result, _ = self.run_target('fine')
-        self.assertTrue(result['fine'])
+        self.assertEqual(result['fine_adjustments'], 1)
         self.assertEqual([speed for _, speed in flight.sent], [2, .5])
 
     def test_outside_band_resends_at_cruise_speed(self):
         flight, result, _ = self.run_target('retry')
-        self.assertFalse(result['fine'])
+        self.assertEqual(result['fine_adjustments'], 0)
         self.assertEqual([speed for _, speed in flight.sent], [2, 2])
 
     def test_position_gap_restarts_stability_window(self):
@@ -156,6 +161,26 @@ class MissionTargetTest(unittest.TestCase):
     def test_attempts_are_bounded(self):
         with self.assertRaisesRegex(RuntimeError, '指点次数耗尽'):
             self.run_target('timeout')
+
+    def test_custom_tolerance_and_stability_change_arrival(self):
+        with TemporaryDirectory() as directory:
+            custom = Path(directory) / 'config.json'
+            config = json.loads(DEFAULT_CONFIG.read_text(encoding='utf-8'))
+            config['arrival'].update(horizontal_tolerance_m=1.2, stable_s=2.5)
+            custom.write_text(json.dumps(config), encoding='utf-8')
+            _, arrival = load_config(custom)
+        flight, result, events = self.run_target('fine', arrival)
+        self.assertEqual(result['attempts'], 1)
+        self.assertEqual(events[-1][0], 'ARRIVED')
+        self.assertGreaterEqual(flight.now - flight.sent[0][0], 2.5)
+
+    def test_legacy_custom_config_uses_default_arrival(self):
+        with TemporaryDirectory() as directory:
+            custom = Path(directory) / 'config.json'
+            custom.write_text('{"max_waypoints": 80}', encoding='utf-8')
+            max_waypoints, arrival = load_config(custom)
+        self.assertEqual(max_waypoints, 80)
+        self.assertEqual(arrival, load_config(DEFAULT_CONFIG)[1])
 
 
 if __name__ == '__main__':

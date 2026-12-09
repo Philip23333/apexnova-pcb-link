@@ -13,10 +13,27 @@ install -d -m 700 "$target"
 if [[ ! -s "$target/token" ]]; then
     (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(48))' > "$target/token")
 fi
-install -m 644 "$root"/pcb-sim/*.py "$target"
 if [[ ! -e "$target/config.json" ]]; then
     install -m 644 "$root/pcb-sim/config.json" "$target/config.json"
+else
+    python3 - "$root/pcb-sim/config.json" "$target/config.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+template, target = map(Path, sys.argv[1:])
+current = json.loads(target.read_text(encoding='utf-8-sig'))
+if 'arrival' not in current:
+    defaults = json.loads(template.read_text(encoding='utf-8'))
+    defaults.update(current)
+    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=target.parent, delete=False) as output:
+        json.dump(defaults, output, ensure_ascii=False, indent=2)
+        output.write('\n')
+    Path(output.name).replace(target)
+PY
 fi
+install -m 644 "$root"/pcb-sim/*.py "$target"
 install -d "$HOME/.config/systemd/user"
 cat > "$HOME/.config/systemd/user/apexnova-pcb-sim.service" <<EOF
 [Unit]

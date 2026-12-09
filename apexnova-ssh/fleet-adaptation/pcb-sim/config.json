@@ -1,3 +1,31 @@
 {
-  "max_waypoints": 100
+  "_comments": {
+    "reload": "PCB 服务启动时读取。修改后需重启 PCB 服务。",
+    "max_waypoints": "单次任务允许的最大航点数量，取 1 至 100 之间的整数。",
+    "arrival": {
+      "horizontal_tolerance_m": "到点内圈的水平误差上限，单位为米。单拍前也复核此容差。",
+      "height_tolerance_m": "到点内圈的高度误差上限，单位为米。单拍前也复核此容差。",
+      "horizontal_speed_mps": "停稳时允许的水平速度上限，单位为米每秒。",
+      "vertical_speed_mps": "停稳时允许的垂直速度绝对值上限，单位为米每秒。",
+      "stable_s": "位置和速度同时达标的连续时长，单位为秒。重试前也用此时长确认停稳。",
+      "fine_horizontal_tolerance_m": "微调外圈的水平误差上限，单位为米，须不小于对应的内圈容差。复核超时且已停稳时，在内圈外、外圈内可发起微调。",
+      "fine_height_tolerance_m": "微调外圈的高度误差上限，单位为米，须不小于对应的内圈容差。",
+      "fine_speed_mps": "微调指点的速度，单位为米每秒。",
+      "max_fine_adjustments": "单个航点最多发起的微调轮数。",
+      "max_attempts": "单个航点最多下发的指点次数，含首次、重发及微调。"
+    }
+  },
+  "max_waypoints": 100,
+  "arrival": {
+    "horizontal_tolerance_m": 0.5,
+    "height_tolerance_m": 0.5,
+    "horizontal_speed_mps": 0.3,
+    "vertical_speed_mps": 0.2,
+    "stable_s": 1,
+    "fine_horizontal_tolerance_m": 2,
+    "fine_height_tolerance_m": 1.5,
+    "fine_speed_mps": 0.5,
+    "max_fine_adjustments": 1,
+    "max_attempts": 3
+  }
 }
