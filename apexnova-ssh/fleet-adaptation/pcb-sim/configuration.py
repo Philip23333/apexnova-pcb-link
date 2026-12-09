@@ -36,6 +36,21 @@ def load_service(args):
     if not isinstance(device, str) or not device:
         raise ValueError('service.device_id 须填写设备编号')
 
+    logging = section('logging')
+    for field, low, high in (('window_ms', 100, 10000), ('queue_limit', 16, 65536),
+                             ('max_spool_bytes', 65536, 1073741824), ('batch_size', 1, 100),
+                             ('upload_timeout_s', 1, 60)):
+        value = logging[field]
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f'logging.{field} 须为 {low} 至 {high} 的整数')
+    if logging['clock_status'] not in ('UNKNOWN', 'SYNCED', 'UNSYNCED'):
+        raise ValueError('logging.clock_status 无效')
+    if logging['upload_url'] and (not logging['upload_url'].startswith(('http://', 'https://'))
+                                  or not logging['auth_device_id']):
+        raise ValueError('PCB 日志上传须配置 HTTP(S) 地址和设备认证 ID')
+    logging['spool'] = directory / logging['spool']
+    logging['device_token_file'] = directory / logging['device_token_file']
+
     vehicle = dict(device_id=device, home=flight.get('home'))
     sitl_port = None
     if flight['mode'] == 'simulation':
@@ -79,5 +94,5 @@ def load_service(args):
         gimbal['camera_topic'] = gimbal.get('camera_topic') or vehicle['camera_topic']
 
     return SimpleNamespace(max_waypoints=max_waypoints, arrival=arrival, vehicle=vehicle,
-                           flight=flight, gimbal=gimbal, sitl_port=sitl_port,
+                           flight=flight, gimbal=gimbal, sitl_port=sitl_port, logging=logging,
                            data=data, token_file=token_file, host=host, port=http_port)

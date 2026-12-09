@@ -7,11 +7,26 @@ os.environ.setdefault('MAVLINK20', '1')
 from pymavlink import mavutil
 
 
+def log_value(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    if isinstance(value, (list, tuple)):
+        return [log_value(item) for item in value]
+    return value
+
+
 class Flight:
-    def __init__(self, port, system, heartbeat_max_age=8):
+    def __init__(self, port, system, heartbeat_max_age=8, journal=None, run_id=None):
         self.link = mavutil.mavlink_connection(f'tcp:127.0.0.1:{port}',
                                                source_system=252, source_component=191)
         self.system = system
+        self.journal, self.run_id = journal, run_id
+        self.link_state = None
+        self.flight_state = {}
+        if journal:
+            self.link.mav.set_send_callback(self.log_message, 'TX')
         self.heartbeat_max_age = heartbeat_max_age
         self.samples = {}
         self.acks = {}
@@ -36,6 +51,8 @@ class Flight:
             self.heartbeat_at = now
         message = self.link.recv_match(blocking=True, timeout=timeout)
         while message is not None:
+            if self.journal:
+                self.log_message(message, 'RX')
             if message.get_srcSystem() == self.system and message.get_srcComponent() == 1:
                 name = message.get_type()
                 now = time.monotonic()
@@ -47,6 +64,39 @@ class Flight:
                     if name == 'GLOBAL_POSITION_INT':
                         self.position_received_at = time.time()
             message = self.link.recv_match(blocking=False)
+        if self.journal:
+            alive = self.heartbeat() is not None
+            if self.link_state != alive:
+                if self.link_state is not None or alive:
+                    self.journal.record('sitl', 'HEARTBEAT_RESTORED' if alive else 'HEARTBEAT_TIMEOUT', 'LOCAL',
+                                        {'available': alive}, execution_id=self.run_id)
+                self.link_state = alive
+
+    def log_message(self, message, direction):
+        name = message.get_type()
+        data = {key: log_value(value) for key, value in message.to_dict().items()}
+        sysid, compid = message.get_srcSystem(), message.get_srcComponent()
+        msgid = message.get_msgId()
+        instance = getattr(message, 'gps_id', None)
+        data.update(message_id=msgid, system_id=sysid, component_id=compid, instance=instance)
+        raw = message.get_msgbuf()
+        kind = 'DIAGNOSTIC' if name in ('BAD_DATA', 'UNKNOWN') or name.startswith('UNKNOWN_') else 'TELEMETRY'
+        group = (direction, sysid, compid, msgid, instance, name)
+        if name in ('COMMAND_LONG', 'COMMAND_INT', 'COMMAND_ACK', 'STATUSTEXT'):
+            kind, group = name, None
+        if direction == 'RX' and sysid == self.system and compid == 1:
+            state = None
+            if name == 'HEARTBEAT':
+                state = (message.custom_mode, bool(message.base_mode & 128))
+            elif name == 'GPS_RAW_INT':
+                state = message.fix_type
+            if state is not None and self.flight_state.get(name) != state:
+                self.journal.record('sitl', name + '_CHANGE', direction, dict(data, previous=self.flight_state.get(name)),
+                                    execution_id=self.run_id, raw=raw)
+                self.flight_state[name] = state
+        if kind == 'DIAGNOSTIC':
+            data.pop('data', None)
+        self.journal.record('sitl', kind, direction, data, execution_id=self.run_id, raw=raw, group=group)
 
     def message(self, name, max_age=3):
         sample = self.samples.get(name)

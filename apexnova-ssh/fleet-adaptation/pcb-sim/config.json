@@ -43,6 +43,18 @@
       "max_image_bytes": 16777216
     }
   },
+  "logging": {
+    "spool": "pcb-logs",
+    "window_ms": 1000,
+    "queue_limit": 4096,
+    "max_spool_bytes": 67108864,
+    "batch_size": 100,
+    "clock_status": "UNKNOWN",
+    "upload_url": "",
+    "auth_device_id": "",
+    "device_token_file": "pcb-log-token",
+    "upload_timeout_s": 5
+  },
   "max_waypoints": 100,
   "arrival": {
     "horizontal_tolerance_m": 0.5,

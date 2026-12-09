@@ -13,6 +13,7 @@ from arrival import DEFAULT_CONFIG
 from c12 import C12Camera, device_target
 from configuration import load_service
 from mission import CameraLink, Mission, validate
+from pcb_log import PcbLog
 
 
 RUN_PATH = re.compile(r'/runs/([a-f0-9-]{36})(?:/photos/([a-f0-9-]{36}))?')
@@ -20,12 +21,13 @@ TERMINAL = {'SUCCEEDED', 'FAILED'}
 
 
 class Registry:
-    def __init__(self, settings, open_flight, open_camera, preflight):
+    def __init__(self, settings, open_flight, open_camera, preflight, journal=None):
         self.vehicle, self.root = settings.vehicle, settings.data
         self.max_waypoints = settings.max_waypoints
         self.arrival = settings.arrival
         self.open_flight, self.open_camera = open_flight, open_camera
         self.preflight = preflight
+        self.journal = journal
         self.real_gimbal = settings.gimbal['mode'] == 'real'
         self.pose_wait_s = settings.gimbal['c12']['pose_wait_s'] if self.real_gimbal else 8
         self.capture_wait_s = settings.gimbal['c12']['capture_wait_s'] if self.real_gimbal else 3
@@ -77,6 +79,10 @@ class Registry:
             temporary = self.root / run_id / 'run.tmp'
             temporary.write_text(json.dumps(run, ensure_ascii=False), encoding='utf-8')
             temporary.replace(temporary.with_suffix('.json'))
+            if self.journal:
+                self.journal.record('mission', kind, 'LOCAL', details, execution_id=run_id,
+                                    action_id=details.get('action_id', details.get('capture_id')),
+                                    event_id=events[-1]['id'])
 
     def start(self, pack):
         run_id = pack['run_id']
@@ -98,7 +104,7 @@ class Registry:
             def execute():
                 try:
                     Mission(pack, directory, lambda kind, **details: self.event(run_id, kind, **details),
-                            singles, segments, self.arrival, self.open_flight, self.open_camera,
+                            singles, segments, self.arrival, lambda: self.open_flight(run_id), self.open_camera,
                             self.pose_wait_s, self.capture_wait_s, self.real_gimbal).execute()
                 finally:
                     with self.lock:
@@ -179,7 +185,7 @@ def handler(registry, token):
     return Handler
 
 
-def build_registry(settings):
+def build_registry(settings, journal=None):
     def preflight(singles, segments):
         if settings.flight['mode'] == 'real':
             raise Unavailable('真实飞行任务通道已锁定')
@@ -195,18 +201,19 @@ def build_registry(settings):
             except (OSError, RuntimeError) as error:
                 raise Unavailable(f'C12 板端未就绪：{error}') from error
 
-    def open_flight():
+    def open_flight(run_id=None):
         if settings.flight['mode'] != 'simulation':
             raise Unavailable('真实飞行任务通道已锁定')
         from flight import Flight
-        return Flight(settings.sitl_port, settings.vehicle['sysid'], settings.flight['heartbeat_max_age_s'])
+        args = (settings.sitl_port, settings.vehicle['sysid'], settings.flight['heartbeat_max_age_s'])
+        return Flight(*args, journal=journal, run_id=run_id) if journal else Flight(*args)
 
     def open_camera(directory, event):
         if settings.gimbal['mode'] == 'real':
             return C12Camera(settings.gimbal['c12'], directory, event)
         return CameraLink(settings.gimbal, directory)
 
-    return Registry(settings, open_flight, open_camera, preflight)
+    return Registry(settings, open_flight, open_camera, preflight, journal)
 
 
 def main():
@@ -228,8 +235,12 @@ def main():
     token = settings.token_file.read_bytes().strip()
     if len(token) < 32:
         raise ValueError('任务通道令牌无效')
-    registry = build_registry(settings)
-    ThreadingHTTPServer((settings.host, settings.port), handler(registry, token)).serve_forever()
+    journal = PcbLog(settings.vehicle['device_id'], settings.logging['spool'], settings.logging)
+    try:
+        registry = build_registry(settings, journal)
+        ThreadingHTTPServer((settings.host, settings.port), handler(registry, token)).serve_forever()
+    finally:
+        journal.close()
 
 
 if __name__ == '__main__':
