@@ -18,5 +18,18 @@
   "pose_error_deg": 1.0,
   "axis_timeout_s": 7,
   "capture_request_s": 3,
-  "download_timeout_s": 10
+  "download_timeout_s": 10,
+  "logging": {
+    "device_id": "SIM00000000000000001",
+    "spool": "/home/neardi/c12-platform/state/pcb-logs",
+    "window_ms": 1000,
+    "queue_limit": 4096,
+    "max_spool_bytes": 67108864,
+    "batch_size": 100,
+    "clock_status": "UNKNOWN",
+    "upload_url": "",
+    "auth_device_id": "",
+    "device_token_file": "/etc/c12-platform/pcb-log-token",
+    "upload_timeout_s": 5
+  }
 }

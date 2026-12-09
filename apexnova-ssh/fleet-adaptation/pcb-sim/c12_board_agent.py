@@ -12,6 +12,8 @@ from uuid import UUID
 from webcontrol import agent, photo, protocol
 from webcontrol.control import HardwareDriver
 
+from pcb_log import PcbLog
+
 
 def angle_packet(template, angle):
     frame = template.replace('{angle}', f'{round(angle * 100) & 0xffff:04X}').encode('ascii')
@@ -63,6 +65,11 @@ class MissionDriver(HardwareDriver):
         self.receipts = Path(config.get('media_receipts', '/home/neardi/c12-platform/state/pcb-photo-receipts'))
         self.server = self.owner = self.pose_task = None
         self.active_pose = None
+        self.run_id = None
+        self.last_pose_frame = None
+        self.stable_action = None
+        log_config = config.get('logging')
+        self.journal = PcbLog(log_config['device_id'], log_config['spool'], log_config) if log_config else None
         self.captures = {}
         self.connections = set()
         self.templates = {'yaw': '#TPUG6wGAY{angle}10', 'pitch': config.get('pitch_template')}
@@ -85,7 +92,22 @@ class MissionDriver(HardwareDriver):
             for connection in tuple(self.connections):
                 connection.close()
             self.socket_path.unlink(missing_ok=True)
-        await super().close()
+        try:
+            await super().close()
+        finally:
+            if self.journal:
+                self.journal.close()
+
+    def datagram_received(self, packet, address):
+        prior = self.pose_tick
+        super().datagram_received(packet, address)
+        if self.pose_tick == prior:
+            return
+        self.last_pose_frame = packet
+        if self.journal:
+            values = dict(zip(('yaw', 'pitch', 'roll'), self.pose_samples[-1][1]))
+            self.journal.record('c12', 'TELEMETRY', 'RX', dict(values, message_type='GAC'),
+                                execution_id=self.run_id, raw=packet, group=('c12', 'GAC'))
 
     async def execute(self, envelope):
         if self.owner:
@@ -120,7 +142,9 @@ class MissionDriver(HardwareDriver):
         for axis, value in targets.items():
             sent = time.monotonic()
             deadline = sent + self.config['axis_timeout_s']
-            self._send(angle_packet(self.templates[axis], value), {'expires_tick': deadline})
+            self._send(angle_packet(self.templates[axis], value),
+                       {'expires_tick': deadline, 'id': self.active_pose[0],
+                        'mission_angle': {'axis': axis, 'target_deg': value}})
             while not self.stable(sent, {axis: value}):
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f'C12 {axis} 未在时限内到位')
@@ -144,8 +168,12 @@ class MissionDriver(HardwareDriver):
             self.pose_task = asyncio.create_task(self.move(targets))
         if not self.pose_task.done() or not self.stable(self.pose_task.result(), targets):
             return {'stable': False}
-        return {'stable': True, 'feedback': True,
-                **dict(zip(('yaw', 'pitch', 'roll'), self.pose_samples[-1][1]))}
+        values = dict(zip(('yaw', 'pitch', 'roll'), self.pose_samples[-1][1]))
+        if self.journal and self.stable_action != action_id:
+            self.journal.record('c12', 'POSE_STABLE_FRAME', 'RX', dict(values, target=targets),
+                                execution_id=self.run_id, action_id=action_id, raw=self.last_pose_frame)
+            self.stable_action = action_id
+        return {'stable': True, 'feedback': True, **values}
 
     def _send(self, packet, envelope):
         if packet == protocol.CAPTURE and 'mission_pose' in envelope:
@@ -153,6 +181,10 @@ class MissionDriver(HardwareDriver):
             if not self.stable(after, targets):
                 raise protocol.ControlError('pose_unstable', '快门前 C12 姿态已失稳', 409)
         super()._send(packet, envelope)
+        if self.journal:
+            kind = 'SHUTTER_FRAME' if packet == protocol.CAPTURE else 'COMMAND_FRAME'
+            self.journal.record('c12', kind, 'TX', envelope.get('mission_angle', {}),
+                                execution_id=self.run_id, action_id=envelope.get('id'), raw=packet)
 
     async def capture(self, capture_id):
         if capture_id in self.captures:
@@ -210,6 +242,7 @@ class MissionDriver(HardwareDriver):
                     if op in ('check', 'acquire'):
                         self.ready()
                         if op == 'acquire':
+                            self.run_id = str(UUID(request['run_id'])) if 'run_id' in request else None
                             self.owner = writer
                         result = {'ready': True}
                     elif op == 'read_photo':
@@ -245,6 +278,7 @@ class MissionDriver(HardwareDriver):
                 if self.photo_task:
                     await asyncio.gather(self.photo_task, return_exceptions=True)
                 self.pose_task = self.active_pose = self.owner = None
+                self.run_id = self.stable_action = None
                 self.captures.clear()
 
 

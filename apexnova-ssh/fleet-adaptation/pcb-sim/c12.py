@@ -28,7 +28,7 @@ class C12Camera:
         try:
             self.connection.connect(str(config['socket']))
             self.io = self.connection.makefile('rwb')
-            self.exchange('acquire')
+            self.exchange('acquire', run_id=directory.name)
         except Exception:
             if hasattr(self, 'io'):
                 self.io.close()
