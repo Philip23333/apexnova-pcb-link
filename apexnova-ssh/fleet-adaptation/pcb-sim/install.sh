@@ -4,9 +4,19 @@ root=${DRONE_DEPLOY_ROOT:-/srv/apexnova/drone-sim}
 container=apexnova-drone-sim
 inside=/home/sim/ardupilot-gazebo
 target=$root/workspace/ardupilot-gazebo/pcb-sim
-device=${PCB_SIM_DEVICE:-SIM00000000000000001}
-sitl_port=${PCB_SIM_SITL_PORT:-5763}
-listen=${PCB_SIM_BIND:-127.0.0.1}
+legacy_args=""
+if [[ -n "${PCB_SIM_DEVICE:-}" ]]; then
+    [[ "$PCB_SIM_DEVICE" =~ ^SIM[0-9]+$ ]]
+    legacy_args+=" --device $PCB_SIM_DEVICE"
+fi
+if [[ -n "${PCB_SIM_SITL_PORT:-}" ]]; then
+    [[ "$PCB_SIM_SITL_PORT" =~ ^[0-9]+$ ]]
+    legacy_args+=" --sitl-port $PCB_SIM_SITL_PORT"
+fi
+if [[ -n "${PCB_SIM_BIND:-}" ]]; then
+    [[ "$PCB_SIM_BIND" =~ ^[A-Za-z0-9_.:-]+$ ]]
+    legacy_args+=" --host $PCB_SIM_BIND"
+fi
 docker exec "$container" "$inside/venv/bin/python" -c 'import pymavlink'
 docker exec "$container" /usr/bin/python3 -c 'from gz.transport13 import Node; from PIL import Image'
 install -d -m 700 "$target"
@@ -24,8 +34,8 @@ from tempfile import NamedTemporaryFile
 
 template, target = map(Path, sys.argv[1:])
 current = json.loads(target.read_text(encoding='utf-8-sig'))
-if 'arrival' not in current:
-    defaults = json.loads(template.read_text(encoding='utf-8'))
+defaults = json.loads(template.read_text(encoding='utf-8'))
+if any(section not in current for section in ('service', 'flight', 'gimbal', 'arrival')):
     defaults.update(current)
     with NamedTemporaryFile(mode='w', encoding='utf-8', dir=target.parent, delete=False) as output:
         json.dump(defaults, output, ensure_ascii=False, indent=2)
@@ -40,7 +50,7 @@ cat > "$HOME/.config/systemd/user/apexnova-pcb-sim.service" <<EOF
 Description=PCB mission scheduler for ArduCopter SITL
 
 [Service]
-ExecStart=/usr/bin/docker exec -e GZ_PARTITION=stage-ardupilot-server-20261102 -e GZ_IP=127.0.0.1 $container $inside/venv/bin/python -u $inside/pcb-sim/server.py --runtime $inside/config/fleet/runtime.json --device $device --sitl-port $sitl_port --data $inside/pcb-sim/runs --token-file $inside/pcb-sim/token --host $listen
+ExecStart=/usr/bin/docker exec -e GZ_PARTITION=stage-ardupilot-server-20261102 -e GZ_IP=127.0.0.1 $container $inside/venv/bin/python -u $inside/pcb-sim/server.py --config $inside/pcb-sim/config.json$legacy_args
 Restart=always
 RestartSec=3
 ExecStop=/usr/bin/docker exec $container pkill -TERM -f ^$inside/venv/bin/python\\ -u\\ $inside/pcb-sim/server.py

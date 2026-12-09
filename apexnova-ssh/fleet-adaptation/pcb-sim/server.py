@@ -1,4 +1,4 @@
-"""Authenticated task channel and durable run journal for one simulation aircraft."""
+"""Authenticated task channel and durable run journal for one PCB."""
 import argparse
 import hmac
 import json
@@ -9,8 +9,10 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from arrival import DEFAULT_CONFIG, load_config
-from mission import Mission, validate
+from arrival import DEFAULT_CONFIG
+from c12 import C12Camera, device_target
+from configuration import load_service
+from mission import CameraLink, Mission, validate
 
 
 RUN_PATH = re.compile(r'/runs/([a-f0-9-]{36})(?:/photos/([a-f0-9-]{36}))?')
@@ -18,16 +20,22 @@ TERMINAL = {'SUCCEEDED', 'FAILED'}
 
 
 class Registry:
-    def __init__(self, vehicle, port, root, max_waypoints, arrival):
-        self.vehicle, self.port, self.root = vehicle, port, root
-        self.max_waypoints = max_waypoints
-        self.arrival = arrival
+    def __init__(self, settings, open_flight, open_camera, preflight):
+        self.vehicle, self.root = settings.vehicle, settings.data
+        self.max_waypoints = settings.max_waypoints
+        self.arrival = settings.arrival
+        self.open_flight, self.open_camera = open_flight, open_camera
+        self.preflight = preflight
+        self.real_gimbal = settings.gimbal['mode'] == 'real'
+        self.pose_wait_s = settings.gimbal['c12']['pose_wait_s'] if self.real_gimbal else 8
+        self.capture_wait_s = settings.gimbal['c12']['capture_wait_s'] if self.real_gimbal else 3
+        root = self.root
         self.lock = threading.RLock()
         self.runs = {}
         self.active = None
         root.mkdir(parents=True, exist_ok=True)
         for path in root.glob('*/run.json'):
-            run = json.loads(path.read_text())
+            run = json.loads(path.read_text(encoding='utf-8'))
             run_id = run['pack']['run_id']
             self.runs[run_id] = run
             if run['status'] not in TERMINAL:
@@ -53,9 +61,10 @@ class Registry:
                 if existing['pack'] != pack:
                     raise Conflict('运行 ID 已用于其他任务包')
                 return existing
-            validate(pack, self.vehicle['device_id'], self.max_waypoints)
+            singles, segments = validate(pack, self.vehicle['device_id'], self.max_waypoints)
             if self.active:
-                raise Conflict('该仿真机正在执行 PCB 任务')
+                raise Conflict('该设备正在执行 PCB 任务')
+            self.preflight(singles, segments)
             directory = self.root / run_id
             directory.mkdir()
             self.runs[run_id] = dict(pack=pack, status='QUEUED', events=[], photos=[])
@@ -64,9 +73,9 @@ class Registry:
 
             def execute():
                 try:
-                    Mission(pack, self.vehicle, self.port, directory,
-                            lambda kind, **details: self.event(run_id, kind, **details),
-                            self.max_waypoints, self.arrival).execute()
+                    Mission(pack, directory, lambda kind, **details: self.event(run_id, kind, **details),
+                            singles, segments, self.arrival, self.open_flight, self.open_camera,
+                            self.pose_wait_s, self.capture_wait_s, self.real_gimbal).execute()
                 finally:
                     with self.lock:
                         self.active = None
@@ -76,6 +85,10 @@ class Registry:
 
 
 class Conflict(Exception):
+    pass
+
+
+class Unavailable(Exception):
     pass
 
 
@@ -134,36 +147,65 @@ def handler(registry, token):
                     self.respond(200, run)
             except Conflict as error:
                 self.respond(409, {'error': str(error)})
+            except Unavailable as error:
+                self.respond(503, {'error': str(error)})
             except (KeyError, AttributeError, ValueError, TypeError) as error:
                 self.respond(400, {'error': str(error)})
 
     return Handler
 
 
+def build_registry(settings):
+    def preflight(singles, segments):
+        if settings.flight['mode'] == 'real':
+            raise Unavailable('真实飞行任务通道已锁定')
+        if settings.gimbal['mode'] == 'real':
+            config = settings.gimbal['c12']
+            for target in singles.values():
+                device_target(target, config)
+            for segment in segments.values():
+                if 'pose' in segment:
+                    device_target(segment['pose'], config)
+            try:
+                C12Camera.check(config)
+            except (OSError, RuntimeError) as error:
+                raise Unavailable(f'C12 板端未就绪：{error}') from error
+
+    def open_flight():
+        if settings.flight['mode'] != 'simulation':
+            raise Unavailable('真实飞行任务通道已锁定')
+        from flight import Flight
+        return Flight(settings.sitl_port, settings.vehicle['sysid'], settings.flight['heartbeat_max_age_s'])
+
+    def open_camera(directory, event):
+        if settings.gimbal['mode'] == 'real':
+            return C12Camera(settings.gimbal['c12'], directory, event)
+        return CameraLink(settings.gimbal, directory)
+
+    return Registry(settings, open_flight, open_camera, preflight)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--runtime', type=Path, required=True)
-    parser.add_argument('--device', required=True)
-    parser.add_argument('--sitl-port', type=int, required=True)
-    parser.add_argument('--data', type=Path, required=True)
-    parser.add_argument('--token-file', type=Path, required=True)
+    parser.add_argument('--runtime', type=Path)
+    parser.add_argument('--device')
+    parser.add_argument('--sitl-port', type=int)
+    parser.add_argument('--data', type=Path)
+    parser.add_argument('--token-file', type=Path)
     parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument('--host', default='127.0.0.1')
-    parser.add_argument('--port', type=int, default=9491)
+    parser.add_argument('--host')
+    parser.add_argument('--port', type=int)
     args = parser.parse_args()
     try:
-        max_waypoints, arrival = load_config(args.config)
-    except (OSError, KeyError, ValueError) as error:
+        settings = load_service(args)
+    except (OSError, KeyError, TypeError, ValueError) as error:
         parser.error(f'{args.config}: {error}')
     os.umask(0o077)
-    token = args.token_file.read_bytes().strip()
+    token = settings.token_file.read_bytes().strip()
     if len(token) < 32:
         raise ValueError('任务通道令牌无效')
-    vehicle = next(v for v in json.loads(args.runtime.read_text())['vehicles'] if v['device_id'] == args.device)
-    if not args.device.startswith('SIM') or args.sitl_port == vehicle['sitl_port']:
-        raise ValueError('任务通道仅允许接入独立的仿真端点')
-    registry = Registry(vehicle, args.sitl_port, args.data, max_waypoints, arrival)
-    ThreadingHTTPServer((args.host, args.port), handler(registry, token)).serve_forever()
+    registry = build_registry(settings)
+    ThreadingHTTPServer((settings.host, settings.port), handler(registry, token)).serve_forever()
 
 
 if __name__ == '__main__':

@@ -9,9 +9,6 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid5
 
-from flight import Flight
-
-
 def number(value, low, high):
     if type(value) not in (int, float) or not low <= value <= high:
         raise ValueError(f'数值须在 {low} 至 {high} 之间')
@@ -19,7 +16,7 @@ def number(value, low, high):
 
 def validate(pack, device, max_waypoints):
     if type(pack['version']) is not int or pack['version'] != 1 or pack['device_id'] != device:
-        raise ValueError('版本或仿真设备无效')
+        raise ValueError('任务包版本或设备无效')
     if str(UUID(pack['run_id'])) != pack['run_id']:
         raise ValueError('运行 ID 需使用标准 UUID')
     flight, payload = pack['flight'], pack['payload']
@@ -88,11 +85,11 @@ def errors(point, position):
 
 
 class CameraLink:
-    def __init__(self, vehicle, directory):
+    def __init__(self, settings, directory):
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.process = subprocess.Popen(
-            ['/usr/bin/python3', '-u', str(Path(__file__).with_name('payload.py')),
-             vehicle['gimbal_prefix'], vehicle['camera_topic'], str(directory)],
+            [settings['python'], '-u', str(Path(__file__).with_name('payload.py')),
+             settings['gimbal_prefix'], settings['camera_topic'], str(directory)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             if not self.executor.submit(self.process.stdout.readline).result(5):
@@ -120,8 +117,10 @@ class CameraLink:
 
 
 class Segment:
-    def __init__(self, mission, start, end, interval, pose):
+    def __init__(self, mission, start, end, interval, pose, pose_wait_s=12, capture_wait_s=3):
         self.mission, self.start, self.end, self.pose = mission, start, end, pose
+        self.pose_wait_s, self.capture_wait_s = pose_wait_s, capture_wait_s
+        self.action = dict(from_point=start['id'], to_point=end['id'])
         self.interval, self.index = interval, 1
         self.travel_m = 0.0
         self.path = deque(maxlen=40)
@@ -137,12 +136,12 @@ class Segment:
         def ready():
             flight.guided()
             attitude = flight.attitude()
-            pose = self.mission.pose(self.pose)
+            pose = self.mission.pose(self.pose, self.action)
             if not attitude or not pose or not pose['stable']:
                 return False
             return abs((math.degrees(attitude['yaw']) - heading + 180) % 360 - 180) <= 3
 
-        flight.wait(ready, 12, '航段航向和云台稳定')
+        flight.wait(ready, self.pose_wait_s, '航段航向和云台稳定')
 
     def track(self, position):
         if self.path:
@@ -164,7 +163,7 @@ class Segment:
         while self.index < reached:
             self.mission.event('MISSED', **self.photo_context(), reason='累计里程跨过多个未拍间隔')
             self.index += 1
-        pose = self.mission.pose(self.pose) if self.pending is None else None
+        pose = self.mission.pose(self.pose, self.action) if self.pending is None else None
         if self.index == reached and pose and pose['stable']:
             context = self.photo_context()
             self.pending = (self.mission.capture(context, pose), context)
@@ -177,7 +176,9 @@ class Segment:
         if not wait and not future.done():
             return
         try:
-            photo = future.result(3)
+            if wait and not future.done():
+                self.mission.wait_capture(future, self.capture_wait_s)
+            photo = future.result(0)
             position = self.mission.exposure_position(photo)
             actual = next((distance for sample, distance in reversed(self.path) if sample == position), None)
             self.mission.event('PHOTO', **context, **photo, exposure_position=position, exposure_distance_m=actual)
@@ -194,9 +195,14 @@ class Segment:
 
 
 class Mission:
-    def __init__(self, pack, vehicle, port, directory, event, max_waypoints, arrival):
-        self.pack, self.vehicle, self.port, self.directory, self.write_event = pack, vehicle, port, directory, event
-        self.singles, self.segments = validate(pack, vehicle['device_id'], max_waypoints)
+    def __init__(self, pack, directory, event, singles, segments, arrival, open_flight, open_camera,
+                 pose_wait_s, capture_wait_s, real_gimbal):
+        self.pack, self.directory, self.write_event = pack, directory, event
+        self.singles, self.segments = singles, segments
+        self.open_flight, self.open_camera = open_flight, open_camera
+        self.pose_wait_s, self.capture_wait_s, self.real_gimbal = pose_wait_s, capture_wait_s, real_gimbal
+        self.pose_action = None
+        self.pose_stable = False
         self.arrival = arrival
         self.flight = self.camera = None
         self.positions = deque(maxlen=40)
@@ -220,17 +226,36 @@ class Mission:
         nearest = min(self.positions, key=lambda p: abs(p['received_at'] - exposure))
         return nearest if abs(nearest['received_at'] - exposure) <= .3 else None
 
-    def pose(self, target):
+    def pose(self, target, context):
         attitude = self.flight.attitude()
-        if not attitude:
+        if not attitude and not self.real_gimbal:
             return None
-        future = self.camera.executor.submit(self.camera.request, op='pose', target=target, attitude=attitude)
-        return future.result(2)
+        angles = {axis: target[axis] for axis in ('yaw_deg', 'pitch_deg')}
+        action_id = str(uuid5(UUID(self.pack['run_id']), json.dumps(context, sort_keys=True)))
+        if self.pose_action != action_id:
+            self.pose_action = action_id
+            self.pose_stable = False
+            self.event('GIMBAL_SETPOINT', action_id=action_id, target=angles, **context)
+        future = self.camera.executor.submit(self.camera.request, op='pose', target=angles,
+                                             attitude=attitude, action_id=action_id)
+        pose = future.result(2)
+        if pose and pose['stable'] and not self.pose_stable:
+            self.pose_stable = True
+            self.event('GIMBAL_STABLE', action_id=action_id, target=angles, pose=pose, **context)
+        return pose
 
     def capture(self, context, pose):
         capture_id = str(uuid5(UUID(self.pack['run_id']), json.dumps(context, sort_keys=True)))
-        self.event('SHUTTER', capture_id=capture_id, **context, position=self.sample())
-        return self.camera.executor.submit(self.camera.request, op='capture', capture_id=capture_id, pose=pose)
+        event_type = 'SHUTTER_INTENT' if self.real_gimbal else 'SHUTTER'
+        self.event(event_type, capture_id=capture_id, **context, position=self.sample())
+        return self.camera.executor.submit(self.camera.request, op='capture', capture_id=capture_id,
+                                           pose=pose, context=context)
+
+    def wait_capture(self, pending, seconds):
+        deadline = time.monotonic() + seconds
+        while not pending.done() and time.monotonic() < deadline:
+            self.flight.poll(.05)
+            self.sample()
 
     def target(self, point, segment, budget=None):
         flight = self.flight
@@ -301,11 +326,12 @@ class Mission:
 
     def photo_at(self, point, budget):
         target = self.singles[point['id']]
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + self.pose_wait_s
+        context = {'point': point['id']}
         while time.monotonic() < deadline:
             self.flight.poll()
             self.flight.guided()
-            pose = self.pose(target)
+            pose = self.pose(target, context)
             position = self.sample()
             if not pose or not pose['stable'] or not position:
                 continue
@@ -313,12 +339,11 @@ class Mission:
             if not (self.arrival.within_inner(horizontal, vertical) and self.arrival.stopped(position)):
                 budget = self.target(point, None, budget)
                 continue
-            context = {'point': point['id']}
             pending = self.capture(context, pose)
-            while not pending.done() and time.monotonic() < deadline:
-                self.flight.poll(.05)
-                self.sample()
-            photo = pending.result(.1)
+            self.wait_capture(pending, self.capture_wait_s)
+            if not pending.done():
+                raise RuntimeError(f'{point["id"]} 等待成片超时（{self.capture_wait_s} 秒）')
+            photo = pending.result()
             self.event('PHOTO', **context, **photo, exposure_position=self.exposure_position(photo))
             return
         raise RuntimeError(f'{point["id"]} 云台或飞机未稳定')
@@ -327,10 +352,10 @@ class Mission:
         flight_config = self.pack['flight']
         owns_flight = False
         try:
-            self.flight = Flight(self.port, self.vehicle['sysid'])
+            self.flight = self.open_flight()
             if self.flight.armed() is not False:
                 raise RuntimeError('已有飞行任务或飞控状态未知')
-            self.camera = CameraLink(self.vehicle, self.directory)
+            self.camera = self.open_camera(self.directory, self.event)
             self.event('ACCEPTED')
             self.event('TAKEOFF')
             owns_flight = True
@@ -339,8 +364,9 @@ class Mission:
             for point in flight_config['points']:
                 segment = None
                 if prior and (action := self.segments.get((prior['id'], point['id']))):
-                        pose = action['pose'] if 'pose' in action else self.singles[action['pose_from']]
-                        segment = Segment(self, prior, point, action['interval_m'], pose)
+                    pose = action['pose'] if 'pose' in action else self.singles[action['pose_from']]
+                    segment = Segment(self, prior, point, action['interval_m'], pose,
+                                      max(12, self.pose_wait_s), self.capture_wait_s)
                 try:
                     if segment:
                         segment.prepare()

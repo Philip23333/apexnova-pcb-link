@@ -8,16 +8,17 @@ from pymavlink import mavutil
 
 
 class Flight:
-    def __init__(self, port, system):
+    def __init__(self, port, system, heartbeat_max_age=8):
         self.link = mavutil.mavlink_connection(f'tcp:127.0.0.1:{port}',
                                                source_system=252, source_component=191)
         self.system = system
+        self.heartbeat_max_age = heartbeat_max_age
         self.samples = {}
         self.acks = {}
         self.heartbeat_at = 0
         try:
-            self.wait(lambda: self.message('HEARTBEAT'), 5, '飞控心跳')
-            if self.message('HEARTBEAT').autopilot != 3:
+            heartbeat = self.wait(self.heartbeat, self.heartbeat_max_age, '飞控心跳')
+            if heartbeat.autopilot != 3:
                 raise RuntimeError('目标飞控类型无效')
             for message, interval in ((33, 200000), (30, 100000), (245, 250000), (24, 500000)):
                 self.require(511, message, interval)
@@ -78,12 +79,15 @@ class Flight:
         attitude = self.message('ATTITUDE', .35)
         return dict(roll=attitude.roll, pitch=attitude.pitch, yaw=attitude.yaw) if attitude else None
 
+    def heartbeat(self):
+        return self.message('HEARTBEAT', self.heartbeat_max_age)
+
     def mode(self):
-        state = self.message('HEARTBEAT')
+        state = self.heartbeat()
         return mavutil.mode_string_v10(state) if state else None
 
     def armed(self):
-        state = self.message('HEARTBEAT')
+        state = self.heartbeat()
         return bool(state.base_mode & 128) if state else None
 
     def guided(self):
