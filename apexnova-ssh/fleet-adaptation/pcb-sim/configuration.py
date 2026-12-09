@@ -65,7 +65,7 @@ def load_service(args):
                     or any(type(value) not in (int, float) for value in limits)
                     or not -180 <= limits[0] <= limits[1] <= 180):
                 raise ValueError(f'gimbal.c12.{axis}_limits_deg 无效')
-        for field in ('request_timeout_s', 'capture_wait_s', 'pose_wait_s'):
+        for field in ('request_timeout_s', 'confirmation_wait_s', 'capture_wait_s', 'pose_wait_s'):
             value = c12[field]
             maximum = 300 if field == 'capture_wait_s' else 120
             if type(value) not in (int, float) or not 0 < value <= maximum:

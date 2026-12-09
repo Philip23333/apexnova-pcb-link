@@ -86,18 +86,23 @@ class C12StorageTest(TestCase):
         directory = self.enterContext(TemporaryDirectory())
         camera = C12Camera.__new__(C12Camera)
         camera.directory = Path(directory)
-        camera.config = {'max_image_bytes': 16 * 1024 * 1024}
+        camera.config = {'max_image_bytes': 16 * 1024 * 1024, 'socket': 'socket',
+                         'request_timeout_s': 2, 'capture_wait_s': 10}
         camera.event = Mock()
-        camera.io = BytesIO(jpeg)
         camera.exchange = Mock(side_effect=[
             {'command_id': capture_id, 'captured_at': '2026-12-09T00:00:00+00:00'},
             {'filename': 'vis_20210101143013743.jpg', 'size_bytes': len(jpeg)},
-            RuntimeError('download interrupted'),
-            {},
         ])
-        saved = camera.capture(capture_id, {'yaw_deg': 30}, {'point': 'P1'})
-        self.assertEqual([call.args[0] for call in camera.exchange.call_args_list],
-                         ['capture', 'result', 'read_photo', 'read_photo'])
+        confirmed = camera.capture(capture_id, {'yaw_deg': 30}, {'point': 'P1'})
+        self.assertEqual([call.args[0] for call in camera.exchange.call_args_list], ['capture', 'result'])
+        self.assertFalse((camera.directory / (capture_id + '.jpg')).exists())
+        with patch('c12.socket.AF_UNIX', 1, create=True), patch('c12.socket.socket') as connect, patch.object(
+                C12Camera, 'call', side_effect=[RuntimeError('download interrupted'),
+                                             {'filename': confirmed['filename'], 'size_bytes': len(jpeg)}]) as call:
+            connect.return_value.__enter__.return_value.makefile.return_value.__enter__.return_value = BytesIO(jpeg)
+            saved = camera.fetch(confirmed)
+            self.assertEqual([entry.args[1] for entry in call.call_args_list], ['read_photo', 'read_photo'])
+        self.assertEqual([entry.args[0] for entry in camera.exchange.call_args_list], ['capture', 'result'])
         self.assertEqual([call.args[0] for call in camera.event.call_args_list], ['SHUTTER', 'PHOTO_CONFIRMED'])
         self.assertEqual((camera.directory / (capture_id + '.jpg')).read_bytes(), jpeg)
         self.assertEqual(saved['sha256'], hashlib.sha256(jpeg).hexdigest())

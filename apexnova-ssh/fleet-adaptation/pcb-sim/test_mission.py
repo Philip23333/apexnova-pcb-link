@@ -33,6 +33,7 @@ class SegmentDistanceTest(unittest.TestCase):
         self.mission = Mock()
         self.mission.pose.return_value = {'stable': True}
         self.mission.capture.side_effect = self.capture
+        self.mission.record_capture.side_effect = lambda photo, context: self.mission.event('PHOTO', **context, **photo)
         self.segment = Segment(self.mission, dict(id='B', lat=0, lon=0),
                                dict(id='C', lat=50 / 111195, lon=0), 10, {})
         self.segment.track(self.position(0, 0))

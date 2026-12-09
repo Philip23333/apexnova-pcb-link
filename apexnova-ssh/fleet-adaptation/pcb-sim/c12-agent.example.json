@@ -1,5 +1,6 @@
 {
   "socket": "/run/c12-platform/pcb-task.sock",
+  "media_receipts": "/home/neardi/c12-platform/state/pcb-photo-receipts",
   "pitch_template": "#TPUG6wGAP{angle}10",
   "yaw_limits_deg": [
     -90,

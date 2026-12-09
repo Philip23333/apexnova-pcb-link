@@ -34,12 +34,36 @@ class Registry:
         self.runs = {}
         self.active = None
         root.mkdir(parents=True, exist_ok=True)
+        interrupted = []
         for path in root.glob('*/run.json'):
             run = json.loads(path.read_text(encoding='utf-8'))
             run_id = run['pack']['run_id']
             self.runs[run_id] = run
             if run['status'] not in TERMINAL:
-                self.event(run_id, 'FAILED', reason='PCB 进程在任务期间重启')
+                interrupted.append(run_id)
+        if interrupted:
+            self.active = interrupted[0]
+            threading.Thread(target=self.recover, args=(interrupted, settings.gimbal), daemon=True).start()
+
+    def recover(self, interrupted, gimbal):
+        try:
+            for run_id in interrupted:
+                run = self.runs[run_id]
+                recorded = {photo['capture_id'] for photo in run['photos']}
+                for pending in tuple(run['events']):
+                    if pending['type'] != 'MEDIA_PENDING' or pending['capture_id'] in recorded:
+                        continue
+                    photo = {key: value for key, value in pending.items() if key not in {'type', 'id', 'at'}}
+                    try:
+                        if gimbal['mode'] != 'real':
+                            raise RuntimeError('当前服务配置没有 C12 原图通道')
+                        self.event(run_id, 'PHOTO', **C12Camera.fetch_photo(gimbal['c12'], self.root / run_id, photo))
+                    except (OSError, RuntimeError) as error:
+                        self.event(run_id, 'MEDIA_FAILED', **photo, reason=str(error) or type(error).__name__)
+                self.event(run_id, 'FAILED', reason='PCB 进程在任务期间重启', flight_result='UNKNOWN')
+        finally:
+            with self.lock:
+                self.active = None
 
     def event(self, run_id, kind, **details):
         with self.lock:

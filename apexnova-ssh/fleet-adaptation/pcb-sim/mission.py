@@ -181,7 +181,7 @@ class Segment:
             photo = future.result(0)
             position = self.mission.exposure_position(photo)
             actual = next((distance for sample, distance in reversed(self.path) if sample == position), None)
-            self.mission.event('PHOTO', **context, **photo, exposure_position=position, exposure_distance_m=actual)
+            self.mission.record_capture(photo, dict(context, exposure_position=position, exposure_distance_m=actual))
         except Exception as error:
             self.mission.event('MISSED', **context, reason=str(error))
         self.pending = None
@@ -205,8 +205,10 @@ class Mission:
         self.pose_stable = False
         self.arrival = arrival
         self.flight = self.camera = None
-        self.positions = deque(maxlen=40)
+        self.positions = deque(maxlen=80)
+        self.confirmed = []
         self.missed_photos = 0
+        self.media_failures = 0
 
     def event(self, kind, **details):
         if kind == 'MISSED':
@@ -222,7 +224,13 @@ class Mission:
     def exposure_position(self, photo):
         if not self.positions:
             return None
-        exposure = datetime.fromisoformat(photo['captured_at']).timestamp()
+        if self.real_gimbal:
+            started, replied = photo['shutter_request_time'], photo['shutter_reply_time']
+            if not 0 <= replied - started <= .6:
+                return None
+            exposure = (started + replied) / 2
+        else:
+            exposure = datetime.fromisoformat(photo['captured_at']).timestamp()
         nearest = min(self.positions, key=lambda p: abs(p['received_at'] - exposure))
         return nearest if abs(nearest['received_at'] - exposure) <= .3 else None
 
@@ -250,6 +258,25 @@ class Mission:
         self.event(event_type, capture_id=capture_id, **context, position=self.sample())
         return self.camera.executor.submit(self.camera.request, op='capture', capture_id=capture_id,
                                            pose=pose, context=context)
+
+    def record_capture(self, photo, context):
+        if self.real_gimbal:
+            self.event('MEDIA_PENDING', **context, **photo)
+            self.confirmed.append((photo, context))
+        else:
+            self.event('PHOTO', **context, **photo)
+
+    def fetch_photos(self):
+        for photo, context in self.confirmed:
+            try:
+                future = self.camera.executor.submit(self.camera.fetch, photo)
+                while not future.done():
+                    self.flight.poll(.05)
+                self.event('PHOTO', **context, **future.result())
+            except Exception as error:
+                self.media_failures += 1
+                self.event('MEDIA_FAILED', **context, **photo, reason=str(error) or type(error).__name__)
+        self.confirmed.clear()
 
     def wait_capture(self, pending, seconds):
         deadline = time.monotonic() + seconds
@@ -340,11 +367,12 @@ class Mission:
                 budget = self.target(point, None, budget)
                 continue
             pending = self.capture(context, pose)
-            self.wait_capture(pending, self.capture_wait_s)
+            confirmation_wait_s = self.camera.confirmation_wait_s if self.real_gimbal else self.capture_wait_s
+            self.wait_capture(pending, confirmation_wait_s)
             if not pending.done():
-                raise RuntimeError(f'{point["id"]} 等待成片超时（{self.capture_wait_s} 秒）')
+                raise RuntimeError(f'{point["id"]} 等待成片确认超时（{confirmation_wait_s} 秒）')
             photo = pending.result()
-            self.event('PHOTO', **context, **photo, exposure_position=self.exposure_position(photo))
+            self.record_capture(photo, dict(context, exposure_position=self.exposure_position(photo)))
             return
         raise RuntimeError(f'{point["id"]} 云台或飞机未稳定')
 
@@ -366,7 +394,8 @@ class Mission:
                 if prior and (action := self.segments.get((prior['id'], point['id']))):
                     pose = action['pose'] if 'pose' in action else self.singles[action['pose_from']]
                     segment = Segment(self, prior, point, action['interval_m'], pose,
-                                      max(12, self.pose_wait_s), self.capture_wait_s)
+                                      max(12, self.pose_wait_s),
+                                      self.camera.confirmation_wait_s if self.real_gimbal else self.capture_wait_s)
                 try:
                     if segment:
                         segment.prepare()
@@ -383,8 +412,12 @@ class Mission:
                 prior = point
             self.event('FINISHING', action=flight_config['finish'])
             result = self.flight.finish(flight_config['finish'])
+            if self.confirmed:
+                self.fetch_photos()
             if self.missed_photos:
                 self.event('FAILED', reason=f'航段照片缺失 {self.missed_photos} 张', flight_result=result)
+            elif self.media_failures:
+                self.event('FAILED', reason=f'C12 原图回传失败 {self.media_failures} 张', flight_result=result)
             else:
                 self.event('SUCCEEDED', flight_result=result)
         except Exception as error:
@@ -395,6 +428,8 @@ class Mission:
                     result = self.flight.finish(flight_config.get('failure_finish', 'RTL'))
                 except Exception as finish_error:
                     self.event('FINISH_FAILED', reason=str(finish_error))
+            if self.confirmed:
+                self.fetch_photos()
             self.event('FAILED', reason=str(error), flight_result=result)
         finally:
             if self.camera:

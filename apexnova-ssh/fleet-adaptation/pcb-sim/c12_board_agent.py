@@ -60,6 +60,7 @@ class MissionDriver(HardwareDriver):
         super().__init__()
         self.config = config
         self.socket_path = Path(config['socket'])
+        self.receipts = Path(config.get('media_receipts', '/home/neardi/c12-platform/state/pcb-photo-receipts'))
         self.server = self.owner = self.pose_task = None
         self.active_pose = None
         self.captures = {}
@@ -70,6 +71,7 @@ class MissionDriver(HardwareDriver):
             raise ValueError('板载 pitch_template 格式无效')
 
     async def start(self):
+        self.receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
         await super().start()
         if stat.S_IMODE(self.socket_path.parent.stat().st_mode) & 0o022:
             raise ValueError('C12 Socket 目录须由服务用户控制')
@@ -181,8 +183,21 @@ class MissionDriver(HardwareDriver):
                 await asyncio.shield(self.photo_task)
             if self.photo['state'] != 'confirmed':
                 raise RuntimeError('C12 TF 卡成片未确认')
-            record['file'] = {'filename': self.photo['basename'], 'size_bytes': self.photo['bytes']}
+            file = {'filename': self.photo['basename'], 'size_bytes': self.photo['bytes']}
+            receipt = self.receipts / (capture_id + '.json')
+            temporary = receipt.with_suffix('.tmp')
+            temporary.write_text(json.dumps(file), encoding='utf-8')
+            temporary.replace(receipt)
+            record['file'] = file
         return record['file']
+
+    async def read_confirmed(self, capture_id):
+        receipt = self.receipts / (capture_id + '.json')
+        if not receipt.is_file():
+            raise RuntimeError('C12 成片凭据不存在')
+        result = json.loads(receipt.read_text(encoding='utf-8'))
+        raw = await download(result['filename'], result['size_bytes'], self.config['download_timeout_s'])
+        return result, raw
 
     async def handle_task(self, reader, writer):
         self.connections.add(writer)
@@ -197,6 +212,8 @@ class MissionDriver(HardwareDriver):
                         if op == 'acquire':
                             self.owner = writer
                         result = {'ready': True}
+                    elif op == 'read_photo':
+                        result, raw = await self.read_confirmed(str(UUID(request['capture_id'])))
                     elif self.owner is not writer:
                         raise RuntimeError('请先获取 C12 动作槽')
                     elif op == 'pose':
@@ -207,9 +224,6 @@ class MissionDriver(HardwareDriver):
                             result = await self.capture(capture_id)
                         elif op == 'result':
                             result = await self.result(capture_id)
-                        elif op == 'read_photo':
-                            result = await self.result(capture_id)
-                            raw = await download(result['filename'], result['size_bytes'], self.config['download_timeout_s'])
                         else:
                             raise ValueError('未知 C12 操作')
                     response = {'result': result}

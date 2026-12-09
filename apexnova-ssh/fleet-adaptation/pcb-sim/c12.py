@@ -2,6 +2,7 @@
 import hashlib
 import json
 import socket
+from time import monotonic, time
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -21,6 +22,7 @@ def device_target(target, config):
 class C12Camera:
     def __init__(self, config, directory, event):
         self.config, self.directory, self.event = config, directory, event
+        self.confirmation_wait_s = config['confirmation_wait_s']
         self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.connection.settimeout(config['request_timeout_s'])
         try:
@@ -70,34 +72,61 @@ class C12Camera:
         return self.capture(**details)
 
     def capture(self, capture_id, pose, context):
+        started = time()
         result = self.exchange('capture', capture_id=capture_id)
+        acknowledged = time()
         self.event('SHUTTER', capture_id=capture_id, camera_command_id=result['command_id'], **context)
         confirmed = self.exchange('result', capture_id=capture_id)
+        photo = dict(capture_id=capture_id, filename=confirmed['filename'], captured_at=result['captured_at'],
+                     pose=pose, size_bytes=confirmed['size_bytes'],
+                     shutter_request_time=started, shutter_reply_time=acknowledged)
         self.event('PHOTO_CONFIRMED', capture_id=capture_id, camera_command_id=result['command_id'],
-                   storage='camera_tf', filename=confirmed['filename'], size_bytes=confirmed['size_bytes'], **context)
-        size = confirmed['size_bytes']
-        if type(size) is not int or not 0 < size <= self.config['max_image_bytes']:
+                   storage='camera_tf', filename=photo['filename'], size_bytes=photo['size_bytes'], **context)
+        return photo
+
+    def fetch(self, photo):
+        return self.fetch_photo(self.config, self.directory, photo)
+
+    @classmethod
+    def fetch_photo(cls, config, directory, photo):
+        capture_id, size = photo['capture_id'], photo['size_bytes']
+        if type(size) is not int or not 0 < size <= config['max_image_bytes']:
             raise RuntimeError('C12 成片大小超过限制')
-        path = self.directory / (capture_id + '.jpg')
+        path = directory / (capture_id + '.jpg')
         temporary = path.with_suffix('.tmp')
+        deadline = monotonic() + config['capture_wait_s']
         try:
             for attempt in range(2):
                 try:
-                    self.exchange('read_photo', capture_id=capture_id)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as transfer:
+                        transfer.settimeout(config['request_timeout_s'])
+                        transfer.connect(str(config['socket']))
+                        with transfer.makefile('rwb') as stream:
+                            receipt = cls.call(stream, 'read_photo', capture_id=capture_id)
+                            if receipt != {'filename': photo['filename'], 'size_bytes': size}:
+                                raise RuntimeError('C12 成片凭据与任务记录不一致')
+                            jpeg = bytearray()
+                            while len(jpeg) < size:
+                                remaining = deadline - monotonic()
+                                if remaining <= 0:
+                                    raise TimeoutError('C12 原图回传超时')
+                                transfer.settimeout(min(config['request_timeout_s'], remaining))
+                                chunk = stream.read1(min(64 * 1024, size - len(jpeg)))
+                                if not chunk:
+                                    break
+                                jpeg.extend(chunk)
+                            if len(jpeg) != size or not jpeg.startswith(b'\xff\xd8') or not jpeg.endswith(b'\xff\xd9'):
+                                raise RuntimeError('C12 返回的文件不是完整 JPEG')
                     break
-                except RuntimeError:
-                    if attempt:
+                except (OSError, RuntimeError):
+                    if attempt or monotonic() >= deadline:
                         raise
-            jpeg = self.io.read(size)
-            if len(jpeg) != size or not jpeg.startswith(b'\xff\xd8') or not jpeg.endswith(b'\xff\xd9'):
-                raise RuntimeError('C12 返回的文件不是完整 JPEG')
             temporary.write_bytes(jpeg)
             temporary.replace(path)
         except Exception:
             temporary.unlink(missing_ok=True)
             raise
-        return dict(capture_id=capture_id, filename=confirmed['filename'], captured_at=result['captured_at'],
-                    pose=pose, sha256=hashlib.sha256(jpeg).hexdigest(), size_bytes=size)
+        return dict(photo, sha256=hashlib.sha256(jpeg).hexdigest())
 
     def close(self):
         try:

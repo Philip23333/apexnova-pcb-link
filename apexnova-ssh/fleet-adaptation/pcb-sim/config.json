@@ -37,6 +37,7 @@
       "yaw_limits_deg": [-90, 90],
       "pitch_limits_deg": [-90, 0],
       "request_timeout_s": 12,
+      "confirmation_wait_s": 15,
       "capture_wait_s": 180,
       "pose_wait_s": 16,
       "max_image_bytes": 16777216
