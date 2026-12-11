@@ -1,0 +1,35 @@
+--- a/webcontrol/agent.py
++++ b/webcontrol/agent.py
+@@ -427,11 +427,13 @@
+ 
+ async def run_agent(url, token, sn, *, hardware=False, allow_insecure_loopback=False,
+                     ca_file=None, ca_data=None, platform=False, stream_state_root=None,
+-                    modem_imei=None, modem_imei_file=None):
++                    modem_imei=None, modem_imei_file=None, driver_factory=None):
+     validate_server_url(url, hardware, allow_insecure_loopback, platform=platform, sn=sn)
+     if len(token) < 32 or not sn or len(sn) > 80:
+         raise ValueError("A device ID and independent agent token of at least 32 characters are required.")
+-    driver = HardwareDriver() if hardware else Simulator()
++    if driver_factory is not None and not hardware:
++        raise ValueError("A custom hardware driver requires --hardware.")
++    driver = (driver_factory or HardwareDriver)() if hardware else Simulator()
+     connection_options = {"ca_file": ca_file, "ca_data": ca_data}
+     if platform:
+         from .board_media import PlatformStreamConfigClient, current_boot_id
+@@ -506,7 +508,7 @@
+                     await waiter
+ 
+ 
+-def main():
++def main(driver_factory=None):
+     parser = argparse.ArgumentParser(description="C12 outbound control agent (simulation by default)")
+     parser.add_argument("--hardware", action="store_true",
+                         help="Explicitly bind the fixed, verified camera UDP endpoints.")
+@@ -526,6 +528,7 @@
+             os.environ.get("C12_PLATFORM_AGENT_TOKEN" if args.platform else "C12_WEB_AGENT_TOKEN", ""),
+             os.environ.get("C12_PLATFORM_DEVICE_SN" if args.platform else "C12_WEB_DEVICE_SN", ""),
+             hardware=args.hardware, allow_insecure_loopback=args.allow_insecure_loopback,
++            driver_factory=driver_factory,
+             ca_file=args.ca_file,
+             platform=args.platform, stream_state_root=args.stream_state_root,
+             modem_imei=os.environ.get("C12_PLATFORM_MODEM_IMEI"),

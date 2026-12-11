@@ -30,6 +30,10 @@
     "upload_url": "",
     "auth_device_id": "",
     "device_token_file": "/etc/c12-platform/pcb-log-token",
-    "upload_timeout_s": 5
-  }
+    "upload_timeout_s": 5,
+    "observer_max_bytes": 8388608,
+    "upload_retry_min_s": 1,
+    "upload_retry_max_s": 60
+  },
+  "attitude_retry_s": 1
 }

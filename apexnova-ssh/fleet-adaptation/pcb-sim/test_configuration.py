@@ -1,0 +1,103 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+
+from pcb.config_model import effective_config, validate_config
+from configuration import load_service
+from observer_data import config_view, save_config
+
+
+class SharedConfigurationTest(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.root / 'pcb.json'
+        self.path.write_text(json.dumps({'flight': {'mode': 'real'}, 'gimbal': {'mode': 'real'},
+                                         'arrival': {'stable_s': 2}}))
+
+    def test_sparse_and_complete_configs_have_identical_effective_values(self):
+        sparse = json.loads(self.path.read_text())
+        complete = effective_config(sparse)
+        self.assertEqual(effective_config(complete), complete)
+        self.path.write_text(json.dumps(sparse))
+        settings = load_service(SimpleNamespace(config=self.path, device=None, data=None, token_file=None,
+                                                host=None, port=None, runtime=None, sitl_port=None))
+        _, observed, _ = config_view(self.path, 'current')
+        self.assertEqual(settings.arrival.stable_s, observed['arrival']['stable_s'])
+        self.assertEqual(settings.logging['spool'], self.root / observed['logging']['spool'])
+
+    def test_dashboard_and_service_reject_same_invalid_cross_field_value(self):
+        _, _, view = config_view(self.path, 'current')
+        with self.assertRaises(ValueError):
+            save_config(self.path, 'current', view['revision'], {'arrival.fine_horizontal_tolerance_m': .1})
+        doc = effective_config({'arrival': {'fine_horizontal_tolerance_m': .1}})
+        with self.assertRaises(ValueError):
+            validate_config(doc)
+
+    def test_profile_capabilities_are_preserved(self):
+        for version in ('legacy', 'hybrid', 'current'):
+            _, _, view = config_view(self.path, version)
+            fields = {field['key']: field for field in view['fields']}
+            self.assertEqual(fields['logging.batch_size']['enabled'], version == 'current')
+            self.assertEqual(fields['arrival.stable_s']['enabled'], version != 'legacy')
+
+    def test_stale_revision_does_not_overwrite_config(self):
+        _, _, view = config_view(self.path, 'current')
+        self.path.write_text('{"max_waypoints": 40}')
+        with self.assertRaises(RuntimeError):
+            save_config(self.path, 'current', view['revision'], {'max_waypoints': 30})
+        self.assertEqual(json.loads(self.path.read_text()), {'max_waypoints': 40})
+
+    def test_hybrid_connections_and_complete_arrival_save(self):
+        _, _, view = config_view(self.path, 'hybrid')
+        self.assertIn('service.host', {field['key'] for field in view['connection']})
+        save_config(self.path, 'hybrid', view['revision'], {'arrival.stable_s': 3})
+        self.assertEqual(set(json.loads(self.path.read_text())['arrival']), set(effective_config({})['arrival']))
+
+    def test_cli_overrides_are_validated_after_merging(self):
+        self.path.write_text('{"service":{"port":0},"flight":{"mode":"real"}}')
+        args = SimpleNamespace(config=self.path, device=None, data=None, token_file=None,
+                               host=None, port=9492, runtime=None, sitl_port=None)
+        self.assertEqual(load_service(args).port, 9492)
+        args.port = 0
+        with self.assertRaises(ValueError):
+            load_service(args)
+
+    def test_ssh_bootstrap_runs_without_remote_modules(self):
+        import base64
+        import subprocess
+        import sys
+        from dashboard import remote_source
+        source = base64.b64decode(remote_source()).decode()
+        with TemporaryDirectory() as directory:
+            request = json.dumps({'action': 'profiles'}).encode()
+            result = subprocess.run([sys.executable, '-B', '-c', source], input=request,
+                                    capture_output=True, cwd=directory, check=True)
+        self.assertEqual(json.loads(result.stdout)['value'][0]['id'], 'c12')
+
+    def test_remote_photo_channel_preserves_all_bytes(self):
+        import ast
+        import base64
+        import subprocess
+        import sys
+        from dashboard import remote_source
+        root = self.root / 'runs'
+        run_id = '11111111-1111-1111-1111-111111111111'
+        photo_id = '22222222-2222-2222-2222-222222222222'
+        directory = root / run_id
+        directory.mkdir(parents=True)
+        jpeg = b'\xff\xd8raw\n\x00\xff\xd9'
+        (directory / (photo_id + '.jpg')).write_bytes(jpeg)
+        (directory / 'run.json').write_text(json.dumps({'photos': [{'capture_id': photo_id}]}))
+        source = base64.b64decode(remote_source()).decode()
+        replacement = f"value = handle(request['action'], request.get('profile'), request.get('payload', {{}}), (Path({str(root)!r}), None))"
+        tree = ast.parse(source)
+        observer = tree.body[-1].value.args[0]
+        observer.value = observer.value.replace(
+            "value = handle(request['action'], request.get('profile'), request.get('payload', {}))", replacement)
+        source = ast.unparse(tree)
+        request = json.dumps({'action': 'photo', 'payload': {'run_id': run_id, 'photo_id': photo_id}}).encode()
+        output = subprocess.run([sys.executable, '-B', '-c', source], input=request,
+                                capture_output=True, check=True).stdout
+        self.assertEqual(output, b'JPG\n' + jpeg)

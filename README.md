@@ -10,6 +10,14 @@ PCB 调度服务接收平台提交的 mission_pack，结合飞控遥测判断到
 
 部署脚本面向已有的 ArduPilot SITL、Gazebo Harmonic 和 Docker 仿真环境。飞控适配需要原环境的基础适配模块、MAVLink 编解码模块及 Node.js 依赖。PCB 服务使用仿真环境的 Python、pymavlink、Gazebo Python 绑定和 Pillow。平台、媒体和中继配置由部署环境提供，观测页由 PCB 侧单独安装。
 
+## 本地 PCB 仿真观测台
+
+在 `pcb-sim` 目录运行 `python dashboard.py`，打开 `http://127.0.0.1:5196/`。Windows 上运行观测台的账户须能用已配置的 OpenSSH 密钥执行 `ssh apexnova@192.168.1.44`。可以加 `--ssh` 更换 SSH 目标，或在 PCB 主机上用 `--data <运行目录> --config <配置文件>` 直接读取本地实例。
+
+任务链路按运行 ID 聚合接包、飞控启动、指点应答、到点、云台姿态、快门、原图和收尾事件。日志可以按来源过滤，查看任务记录、飞控报文和服务日志。飞控采样由带本地观测日志的新版本 PCB 服务生成，历史运行按已经保存的事件和照片展示。
+
+参数页读取选中实例的配置文件。数值可直接编辑，保存时校验整数、范围、微调内外圈和 C12 行程。保存写入配置文件，在 PCB 下次启动时生效。标准仿真旧版支持编辑航点上限，混合实例还支持到点、飞控和 C12 调度参数。
+
 ## 任务包 `mission_pack`
 
 平台 API 将任务作为 JSON 提交到 PCB 的 `POST /runs`，请求体顶层为 `{"mission_pack": {...}}`。请求携带 `Content-Type: application/json` 和 `Authorization: Bearer <token>`，请求体最大 128 KiB。使用 `GET /device` 查询当前 PCB 绑定的设备 ID 和起飞原点。

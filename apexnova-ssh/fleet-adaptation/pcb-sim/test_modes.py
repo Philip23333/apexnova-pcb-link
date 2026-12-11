@@ -9,6 +9,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from pcb.config_model import effective_config
 from arrival import DEFAULT_CONFIG
 from c12 import C12Camera, device_target
 from configuration import load_service
@@ -19,7 +20,7 @@ class ModesTest(TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
         self.root = Path(directory)
-        self.config = json.loads(DEFAULT_CONFIG.read_text(encoding='utf-8'))
+        self.config = effective_config(json.loads(DEFAULT_CONFIG.read_text(encoding='utf-8')))
         self.device = self.config['service']['device_id']
         self.runtime = self.root / 'runtime.json'
         self.runtime.write_text(json.dumps({'vehicles': [{
@@ -96,7 +97,7 @@ class C12StorageTest(TestCase):
         confirmed = camera.capture(capture_id, {'yaw_deg': 30}, {'point': 'P1'})
         self.assertEqual([call.args[0] for call in camera.exchange.call_args_list], ['capture', 'result'])
         self.assertFalse((camera.directory / (capture_id + '.jpg')).exists())
-        with patch('c12.socket.AF_UNIX', 1, create=True), patch('c12.socket.socket') as connect, patch.object(
+        with patch('c12.negotiate'), patch('c12.socket.AF_UNIX', 1, create=True), patch('c12.socket.socket') as connect, patch.object(
                 C12Camera, 'call', side_effect=[RuntimeError('download interrupted'),
                                              {'filename': confirmed['filename'], 'size_bytes': len(jpeg)}]) as call:
             connect.return_value.__enter__.return_value.makefile.return_value.__enter__.return_value = BytesIO(jpeg)

@@ -1,0 +1,24 @@
+--- a/j14_service.py
++++ b/j14_service.py
+@@ -12,7 +12,8 @@
+ import time
+ 
+ from gpio_transport import acquire_pair, sample_worker, send_system_id, system_id_frame, verify_chip
+-from j14_telemetry_rx import BIT_NS, UartReceiver, records
++from j14_telemetry_rx import BIT_NS, UartReceiver
++from j14_frames import records
+ 
+ 
+ SOCKET_PATH = "/run/j14-gpio/control.sock"
+@@ -201,6 +202,11 @@
+             self.send(conn, {"ok": False, "error": "unknown operation"}, close=True)
+ 
+     def handle_record(self, rec):
++        if rec.get("msg") == "DIAGNOSTIC":
++            for conn, (state, _) in list(self.clients.items()):
++                if state == "watch":
++                    self.send(conn, rec)
++            return
+         if (rec["sys"], rec["comp"]) != (1, 1):
+             return
+         name = rec["msg"]

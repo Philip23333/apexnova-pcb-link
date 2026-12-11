@@ -6,11 +6,22 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from pcb.config_model import effective_config
 from arrival import DEFAULT_CONFIG, load_config
 from mission import Mission, Segment, validate
 
 
 class MissionWaypointLimitTest(unittest.TestCase):
+    def test_simulation_without_attitude_emits_no_setpoint(self):
+        mission = Mission.__new__(Mission)
+        mission.flight = Mock()
+        mission.flight.attitude.return_value = None
+        mission.camera = Mock(requires_attitude=True)
+        mission.event = Mock()
+        self.assertIsNone(mission.pose({}, {}))
+        mission.event.assert_not_called()
+        mission.camera.executor.submit.assert_not_called()
+
     def test_configured_waypoint_limit(self):
         pack = dict(version=1, run_id=str(uuid4()), device_id='SIM1',
                     flight=dict(takeoff=dict(height_m=8, height_ref='HOME_RELATIVE'), finish='LAND'),
@@ -166,7 +177,7 @@ class MissionTargetTest(unittest.TestCase):
     def test_custom_tolerance_and_stability_change_arrival(self):
         with TemporaryDirectory() as directory:
             custom = Path(directory) / 'config.json'
-            config = json.loads(DEFAULT_CONFIG.read_text(encoding='utf-8'))
+            config = effective_config(json.loads(DEFAULT_CONFIG.read_text(encoding='utf-8')))
             config['arrival'].update(horizontal_tolerance_m=1.2, stable_s=2.5)
             custom.write_text(json.dumps(config), encoding='utf-8')
             _, arrival = load_config(custom)

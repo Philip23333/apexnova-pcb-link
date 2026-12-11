@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PCB 板端观测台</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+<header class="mast">
+  <div class="brand"><span class="mark" aria-hidden="true">PCB</span><span>板端观测台</span></div>
+  <nav aria-label="观测台">
+    <button type="button" data-tab="overview" aria-selected="true">任务链路</button>
+    <button type="button" data-tab="telemetry" aria-selected="false">真实飞控</button>
+    <button type="button" data-tab="logs" aria-selected="false">日志</button>
+    <button type="button" data-tab="settings" aria-selected="false">参数配置</button>
+  </nav>
+  <output id="connection" aria-live="polite">连接中</output>
+</header>
+<main>
+  <div class="header">
+    <div><h1 id="title">任务链路</h1><div id="detail" class="sub" aria-live="polite"></div></div>
+    <div class="filters">
+      <label>PCB 实例<select id="profile" disabled></select></label>
+      <label>任务运行<select id="runs" disabled><option value="">跟随最新任务</option></select></label>
+    </div>
+  </div>
+  <section class="board-status" aria-label="PCB 板端程序">
+    <div class="section-head"><div><h2>PCB 板端程序</h2><p id="board-updated">正在核查板端服务</p></div>
+      <span id="board-state" class="state-pill">读取中</span></div>
+    <dl id="board-details" class="board-grid"></dl>
+  </section>
+  <p id="error" class="error" role="status" hidden></p>
+  <section id="telemetry" class="surface flight-telemetry" aria-labelledby="title" hidden>
+    <div class="section-head">
+      <div><h2>NJ535S 真实飞控</h2><p id="flight-updated">正在读取 J14 遥测</p></div>
+      <span id="flight-state" class="state-pill">读取中</span>
+    </div>
+    <p id="flight-link" class="notice"></p>
+    <dl id="flight-values" class="board-grid"></dl>
+    <div class="section-head"><h2>接收消息</h2><p>点击消息查看字段与序号</p></div>
+    <div class="scroll"><table>
+      <thead><tr><th>消息</th><th>来源</th><th>数据距今</th><th>累计接收</th><th>状态</th></tr></thead>
+      <tbody id="flight-messages"></tbody>
+    </table></div>
+  </section>
+  <section id="overview" aria-labelledby="title">
+    <div id="run-empty" class="empty surface">正在读取任务记录</div>
+    <div id="run-content" hidden>
+      <div class="metrics">
+        <article><span>PCB 运行状态</span><strong id="run-status"></strong><small id="run-time"></small></article>
+        <article><span>航点到达</span><strong id="progress"></strong><small id="point"></small></article>
+        <article><span>成片</span><strong id="photos"></strong><small id="photo-detail"></small></article>
+        <article><span>飞控收尾</span><strong id="result"></strong><small id="finish"></small></article>
+      </div>
+      <section class="surface chain" aria-label="调度阶段"><ol id="chain"></ol></section>
+      <p id="failure" class="error" role="status" hidden></p>
+      <div class="run-grid">
+        <section class="surface timeline">
+          <div class="section-head"><div><h2>执行时间线</h2><p id="event-count"></p></div>
+            <label class="inline-label">链路<select id="event-channel">
+              <option value="all">全部</option><option value="platform">平台</option>
+              <option value="flight">飞控</option><option value="gimbal">云台</option><option value="pcb">PCB 内部</option>
+            </select></label>
+          </div>
+          <div class="scroll"><table><thead><tr><th>时间</th><th>方向</th><th>事件</th><th>详情</th></tr></thead><tbody id="events"></tbody></table></div>
+        </section>
+        <section class="surface plan">
+          <div class="section-head"><div><h2>任务输入</h2><p id="run-id" class="mono"></p></div></div>
+          <ol id="waypoints"></ol>
+          <details class="raw"><summary>查看 mission_pack JSON</summary><pre id="pack"></pre></details>
+        </section>
+      </div>
+      <section class="surface gallery-section">
+        <div class="section-head"><h2>吊舱成片</h2></div>
+        <div id="gallery" class="gallery"></div>
+        <button id="more-photos" class="button more" type="button" hidden>显示更多照片</button>
+      </section>
+    </div>
+  </section>
+  <section id="logs" class="surface" aria-labelledby="title" hidden>
+    <div class="section-head">
+      <div><h2>PCB 日志</h2><p id="log-count"></p></div>
+      <div class="filters log-filters">
+        <label>来源<select id="log-source">
+          <option value="all">任务与协议</option><option value="flight">飞控</option>
+          <option value="gimbal">云台</option><option value="platform">平台</option>
+          <option value="pcb">PCB 内部</option><option value="service">服务日志</option>
+        </select></label>
+        <label>搜索<input id="log-search" type="search" placeholder="命令、航点、错误"></label>
+      </div>
+    </div>
+    <p id="log-notice" class="notice" role="status"></p>
+    <div id="log-table" class="scroll">
+      <table><thead><tr><th>时间</th><th>方向</th><th>记录</th><th>详情</th></tr></thead><tbody id="log-rows"></tbody></table>
+    </div>
+    <pre id="service-log" class="service-log" hidden></pre>
+    <button id="older" class="button more" type="button" hidden>加载更早的协议记录</button>
+  </section>
+  <section id="settings" class="surface" aria-labelledby="title" hidden>
+    <form id="config-form">
+      <div class="section-head"><div><h2>PCB 参数</h2><p id="modes"></p></div>
+        <div class="actions"><button class="button" id="config-refresh" type="button">重新读取</button>
+          <button class="button primary" id="config-save" type="submit" disabled>保存数值</button></div>
+      </div>
+      <p id="config-status" class="notice" role="status">保存写入选中实例的配置文件。PCB 下次启动时生效。</p>
+      <div id="config-fields"></div>
+      <details id="config-connection" class="config-group" hidden>
+        <summary>连接与部署</summary>
+        <dl class="field-grid" id="connection-fields"></dl>
+      </details>
+    </form>
+  </section>
+</main>
+<dialog id="inspector">
+  <div class="section-head"><h2 id="inspector-title">原始记录</h2>
+    <button class="button" id="inspector-close" type="button">关闭</button></div>
+  <pre id="inspector-json" hidden></pre>
+  <img id="inspector-image" alt="" hidden>
+  <p id="inspector-caption"></p>
+</dialog>
+</body>
+</html>

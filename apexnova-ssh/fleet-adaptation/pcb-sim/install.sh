@@ -23,9 +23,16 @@ install -d -m 700 "$target"
 if [[ ! -s "$target/token" ]]; then
     (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(48))' > "$target/token")
 fi
-install -m 644 "$root/pcb-sim/config.json" "$target/config.defaults.json"
+for package in pcb pcb_board tools; do
+    install -d "$target/$package"
+    install -m 644 "$root"/pcb-sim/"$package"/*.py "$target/$package"
+done
+install -m 644 "$root/pcb-sim/pcb/defaults.json" "$target/pcb/defaults.json"
+install -m 644 "$root/pcb-sim/pcb_board/j14_messages.json" "$target/pcb_board/j14_messages.json"
+install -d "$target/tools/observer"
+install -m 644 "$root"/pcb-sim/tools/observer/* "$target/tools/observer"
 if [[ ! -e "$target/config.json" ]]; then
-    install -m 644 "$target/config.defaults.json" "$target/config.json"
+    install -m 644 "$root/pcb-sim/config.json" "$target/config.json"
 fi
 install -m 644 "$root"/pcb-sim/*.py "$target"
 install -d "$HOME/.config/systemd/user"

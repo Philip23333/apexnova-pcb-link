@@ -1,0 +1,60 @@
+--- a/webcontrol/control.py
++++ b/webcontrol/control.py
+@@ -207,7 +207,9 @@
+         remaining(envelope)
+         if self.transport is None or self.transport.is_closing():
+             raise ControlError("device_offline", "The device transport is unavailable.", 503)
++        self.before_frame_send(packet, envelope)
+         self.transport.sendto(packet)
++        self.after_frame_send(packet, envelope)
+ 
+     async def _get_palette(self, envelope):
+         loop = asyncio.get_running_loop()
+@@ -812,6 +814,47 @@
+         self.photo.update(state="unconfirmed", updated_at=time.time(),
+                           message="A unique new stable visible photo file was not verified.")
+ 
++    @property
++    def pose_feedback(self):
++        """Return the latest monotonic tick and immutable attitude history."""
++        return self.pose_tick, tuple(self.pose_samples)
++
++    @property
++    def action_pending(self):
++        """Include manual commands, motion cleanup and photo confirmation."""
++        return self.busy or any(task is not None and not task.done()
++                               for task in (self.motion_task, self.photo_task))
++
++    async def wait_photo_completion(self):
++        """Finish confirmation without cancelling the single shutter operation."""
++        if self.photo_task is not None:
++            await asyncio.shield(self.photo_task)
++
++    def photo_result(self):
++        """Return a snapshot of the production TF confirmation state."""
++        return dict(self.photo)
++
++    def send_probe(self, packet):
++        """Send a read query through the same transport and observation hooks."""
++        if self.transport is None or self.transport.is_closing():
++            return False
++        self.send_frame(packet, {"expires_tick": time.monotonic() + 1, "priming": True})
++        return True
++
++    def send_frame(self, packet, envelope):
++        """Send through production deadline checks and extension hooks."""
++        self._send(packet, envelope)
++
++    async def capture_once(self, envelope):
++        """Use the production baseline, single shutter and TF observation."""
++        return await self._capture(envelope)
++
++    def before_frame_send(self, packet, envelope):
++        """Validate after transport checks and before transmission."""
++
++    def after_frame_send(self, packet, envelope):
++        """Observe a successful transport write."""
++
+     async def _capture(self, envelope):
+         if self.photo_task is not None and not self.photo_task.done():
+             raise ControlError("photo_busy", "The previous photo is still being verified.", 409)

@@ -1,0 +1,15 @@
+{
+  "j14_service.py": {
+    "sha256_before": "a1aa0c82e3c19ae5ee632f6397354a452c026db228e164ee55a92d0065ae0ea3",
+    "sha256_after": "04b5036a82a36a5763eb8583933eb83a1ee70dbe00aebe0eacc0ff450282f929"
+  },
+  "j14_telemetry_rx.py": {
+    "sha256": "0b526e717be5c31a743be7776d9a22b7e9d1a3f59b28f3ac264a232047c05be9"
+  },
+  "dialect_sources": {
+    "common.xml": "cb2f78aa7daac02b523575277d45ce1ecb2e3019af620b87ffba2129de5d7146",
+    "minimal.xml": "7d6b681815f92e3478e41b30ccba3a3c1fa480cdefa781f6a1861ca2ec4fcbdb",
+    "standard.xml": "530dfa46fa8d25748dbd8985b6984d4ffebfd8485b46963fdf3b6a09f3f63510",
+    "VKFly.xml": "7c95ac04aa658aa8a01a0151560a356d33ecacc55f53ea9d4cc68637ce8293ce"
+  }
+}

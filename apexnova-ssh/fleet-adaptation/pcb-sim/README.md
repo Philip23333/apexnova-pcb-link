@@ -1,0 +1,66 @@
+# PCB 调度程序
+
+`pcb/` 包含调度、飞控、相机适配、共用协议和日志模块。`pcb_board/` 包含 C12 板端代理与原图 FTP 下载。`tools/` 包含观测台、远端数据处理器与静态页面。根目录的原有 Python 入口继续支持既有命令和 systemd 配置。
+
+## 配置
+
+默认值随程序保存在 `pcb/defaults.json`，字段范围与交叉校验在 `pcb/config_model.py`。现场 `config.json` 可只写覆盖项，嵌套对象递归合并。已有完整配置可以继续读取。旧安装遗留的 `config.defaults.json` 可保留，新程序从包资源计算默认值。
+
+`service.data`、`service.token_file`、`flight.runtime_file`、`logging.spool`、`logging.device_token_file` 和 `gimbal.c12.socket` 的相对路径均以现场配置文件所在目录为基准。命令行显式路径按启动时工作目录解析。命令行设备、端口和监听地址覆盖配置后执行校验。
+
+观测台与调度器共用有效配置和校验。观测台继续识别 legacy、hybrid 和 current 的编辑能力，hybrid 保存到点参数时写出完整 arrival 小节。调度器使用 current。观测台通过 SSH 一并发送数据处理器、共用配置代码和默认值，远端无需安装观测工具依赖。
+
+超时、新鲜度、重试次数、消息间隔、MAVLink 源 ID 和日志空间可配置。修改 MAVLink 源 ID 时，ACK 过滤同步使用新值。协议命令 ID、单位换算、像素格式、姿态误差与 JPEG 质量使用命名常量。目录权限与任务令牌最短长度继续校验。
+
+板端 `pcb-task.json` 的 logging 使用同一组日志默认值与校验。其 `device_id` 显式填写归档设备编号，调度器从 `service.device_id` 推导。板端 logging 路径使用绝对路径，示例见 `c12-agent.example.json`。
+
+## 启动与安装
+
+```sh
+python3 server.py --config /path/to/config.json
+python3 dashboard.py
+python3 observer.py --data /path/to/runs
+```
+
+`install.sh` 安装三个包、默认值和静态资源，原 systemd 服务入口继续可用。`install-observer.sh` 从部署源码目录启动兼容入口。仿真相机子进程通过根目录 `payload.py` 进入包内实现。
+
+板端代理目录 `/opt/apexnova/pcb-c12/` 需安装 `pcb/`、`pcb_board/` 和根目录 `c12_board_agent.py`。`pcb/` 需要包含 `defaults.json`。代理 systemd 覆盖文件为 `c12-board-agent.service.conf`。生产包继续从 `/home/neardi/c12-platform/app` 导入，所用解释器需有原生产依赖。
+
+## 生产驱动扩展
+
+`production-patches/` 提供生产 `webcontrol` 的显式工厂、发送前后钩子、姿态快照、动作占用和单次快门接口。补丁基于 manifest 中记录的 SHA-256，先在本地生产源码副本应用。
+
+```sh
+python3 production-patches/apply.py /path/to/c12-platform/app --check
+python3 production-patches/apply.py /path/to/c12-platform/app
+```
+
+代理直接调用扩展接口，生产 WSS 连接循环和 UDP 建链由原包负责。TF 基线、一次快门和成片确认继续执行生产驱动流程。FTP 原图下载由板端包自带实现。部署代理时需要一并安装这两份已核对的生产补丁。
+
+## Socket 协议与日志
+
+真实 NJ535S 遥测通过现有 `j14-gpio.service` 接入。现场配置设置 `flight.j14.enabled=true`，Socket 默认 `/run/j14-gpio/control.sock`。调度器通过经过任务令牌认证的 `GET /telemetry` 读取 J14 状态，观测台的“真实飞控”页面显示心跳、姿态、相对高度、系统状态与消息计数。每条消息按单独时间戳判断新鲜度，过期数值显示为空。VKFly 电压按厂家厘伏单位换算，剩余电量未知时保留未知。
+
+`flight.j14.request_timeout_s` 控制状态读取超时，`flight.j14.max_age_s` 控制新鲜度。J14 Socket 的相对路径以现场配置目录为基准。观测页同步显示 `flight.mode` 对应的任务飞控来源。真实飞行任务控制仍由现有入口校验，遥测显示通过 `status` 查询完成。
+
+无版本请求保持原报文格式。新客户端在新连接上发送无控制副作用的 `negotiate`，当前支持版本 1，旧代理返回已知的不支持错误后继续使用原报文。未知显式版本拒绝执行。
+
+请求行上限为换行前 8192 字节，响应行上限含换行为 64 KiB。动作连接持有互斥槽，断开后取消姿态任务并等待成片确认完成，再释放槽。`read_photo` 使用独立连接，无需动作槽，JSON 回执后紧跟 `size_bytes` 字节原图。原图重取和重启补取使用已确认凭据。
+
+日志保留原始字节、收发方向、会话、序号、动作及运行关联。满队列优先淘汰可聚合项并记录 LOG_DROPPED。上传按原批次原文重试，确认匹配后删除，拒收批次保存为 `.rejected`。观测 sink 的输出失败记录到服务日志，归档流程继续处理。
+
+周期遥测、心跳和 C12 GAC 默认按会话单调时间的 1 秒固定窗口保留最新有效原帧，附有效计数、窗口边界和 `aggregation_version=1`。按接口、方向、来源及 GPS 实例分组，`logging.message_windows_ms` 可按消息类型覆盖窗口。命令、回包、动作证据和状态变化逐条保存。`related_records` 在落盘时绑定设备、会话和序号，同一帧参与多个动作时复用证据。
+
+缓存达到配额的 80% 后，新增诊断只保留窗口计数。超过配额时回收低优先级遥测，先持久化缺失报告，再移除对应批次。报告包含原会话、序号和发生时间范围。动作证据、状态事件和缺失报告优先保留。上传复用 HTTP 连接，失败后按原批次原文退避重试。每 30 秒优先上报一次 `LOG_STATUS`，同时更新 `status.snapshot`，供本地观测台读取待补传批数、字节数和时间范围。
+
+J14 归档使用 `watch` 被动订阅。`production-patches/j14_service.py.patch` 将生产服务接到 `pcb_board/j14_frames.py`，部署时将该模块及 `j14_messages.json` 安装到 `/usr/local/lib/j14-gpio/`。补丁前后哈希和方言来源哈希见 `production-patches/j14-manifest.json`。字段表从项目的 minimal、standard、common 和 VKFly XML 生成，保留完整原帧及独立 CRC 状态，`53031` 采用文档实测的 CRC_EXTRA 39 校验并标记待解码。
+
+## 最小回归
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_mission test_modes test_pcb_log test_contracts test_configuration test_ftp test_flight
+PCB_DRIVER_SOURCE=/path/to/patched/app PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_production_driver
+PCB_J14_SOURCE=/path/to/j14-gpio PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_j14_logging
+```
+
+生产驱动测试核对补丁后的 SHA-256，加载实际生产 HardwareDriver。网络会话和设备传输由测试替换，覆盖工厂注入、钩子顺序、一次快门和动作槽释放。实机飞控、云台动作与照片回传需在部署后验收。
