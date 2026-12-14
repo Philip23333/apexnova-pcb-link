@@ -1,4 +1,5 @@
 """Exact-batch upload and acknowledgement, independent from log sampling."""
+import heapq
 import json
 import http.client
 import logging
@@ -50,7 +51,8 @@ class BatchHttp:
 
 
 class BatchUploader:
-    def __init__(self, outbox):
+    def __init__(self, outbox, upload=None):
+        self.upload = upload
         self.outbox, self.config = outbox, outbox.config
         self.http = BatchHttp()
         self.credential = ''
@@ -67,6 +69,44 @@ class BatchUploader:
             self.thread.join()
         self.http.close()
 
+    def upload_group(self, first):
+        outbox = self.outbox
+        with outbox.disk_lock:
+            paths = [first]
+            batches = [json.loads(first.read_bytes())]
+            size = outbox.batches[first]
+            candidates = heapq.nsmallest(64, outbox.batches)
+            if outbox.status_batches:
+                candidates = heapq.nsmallest(32, outbox.status_batches) + candidates
+            for path in candidates:
+                if path in paths or path not in outbox.batches:
+                    continue
+                if size + outbox.batches[path] > 192 * 1024 or len(paths) >= 32:
+                    break
+                batch = json.loads(path.read_bytes())
+                if batch['session_id'] != batches[0]['session_id']:
+                    continue
+                size += outbox.batches[path]
+                paths.append(path)
+                batches.append(batch)
+            outbox.in_flight = set(paths)
+        receipts = self.upload(batches)
+        if len(receipts) != len(batches):
+            raise RuntimeError('PCB 补传确认数量不匹配')
+        for batch, ack in zip(batches, receipts):
+            self.check_ack(batch, ack)
+        with outbox.disk_lock:
+            for path in paths:
+                path.unlink()
+                outbox.forget_batch(path)
+        return True
+
+    @staticmethod
+    def check_ack(batch, ack):
+        expected = {key: batch[key] for key in ('batch_id', 'device_id', 'session_id')}
+        if any(ack.get(key) != value for key, value in expected.items()) or ack.get('accepted_count') != len(batch['records']):
+            raise RuntimeError('天枢 PCB 日志批次确认不匹配')
+
     def upload_once(self):
         outbox = self.outbox
         with outbox.disk_lock:
@@ -77,13 +117,15 @@ class BatchUploader:
                 return False
             outbox.in_flight = path
         try:
+            if self.upload:
+                return self.upload_group(path)
             body = path.read_bytes()
             batch = json.loads(body)
-            request = Request(self.config['upload_url'], data=body, headers={
-                'Content-Type': 'application/json', 'X-Device-Id': self.config['auth_device_id'],
-                'X-Device-Token': self.credential,
-            })
             try:
+                request = Request(self.config['upload_url'], data=body, headers={
+                    'Content-Type': 'application/json', 'X-Device-Id': self.config['auth_device_id'],
+                    'X-Device-Token': self.credential,
+                })
                 with self.http.open(request, timeout=self.config['upload_timeout_s']) as response:
                     ack = json.loads(response.read(8192))
             except HTTPError as error:
@@ -101,9 +143,7 @@ class BatchUploader:
                         outbox.write_batch([row], False)
                 LOG.error('PCB 日志批次 %s 被天枢拒收，HTTP %d', batch['batch_id'], error.code)
                 return True
-            expected = {key: batch[key] for key in ('batch_id', 'device_id', 'session_id')}
-            if any(ack.get(key) != value for key, value in expected.items()) or ack.get('accepted_count') != len(batch['records']):
-                raise RuntimeError('天枢 PCB 日志批次确认不匹配')
+            self.check_ack(batch, ack)
             with outbox.disk_lock:
                 path.unlink()
                 outbox.forget_batch(path)

@@ -36,6 +36,7 @@ class Registry:
         root = self.root
         self.lock = threading.RLock()
         self.runs = {}
+        self.notify = None
         self.active = None
         root.mkdir(parents=True, exist_ok=True)
         interrupted = []
@@ -80,6 +81,8 @@ class Registry:
             temporary = self.root / run_id / 'run.tmp'
             temporary.write_text(json.dumps(run, ensure_ascii=False), encoding='utf-8')
             temporary.replace(temporary.with_suffix('.json'))
+            if self.notify:
+                self.notify(run_id, events[-1])
             if self.journal:
                 self.journal.record('mission', kind, 'LOCAL', details, execution_id=run_id,
                                     action_id=details.get('action_id', details.get('capture_id')),
@@ -99,7 +102,13 @@ class Registry:
             directory = self.root / run_id
             directory.mkdir()
             self.runs[run_id] = dict(pack=pack, status='QUEUED', events=[], photos=[])
-            self.event(run_id, 'QUEUED')
+            try:
+                self.event(run_id, 'QUEUED')
+            except OSError:
+                self.runs.pop(run_id, None)
+                (directory / 'run.tmp').unlink(missing_ok=True)
+                directory.rmdir()
+                raise
             self.active = run_id
 
             def execute():
@@ -259,12 +268,21 @@ def main():
     token = settings.token_file.read_bytes().strip()
     if len(token) < MIN_TOKEN_BYTES:
         raise ValueError('任务通道令牌无效')
+    prime_config = args.config.with_name('prime.json')
+    business = None
+    if prime_config.exists():
+        config = json.loads(prime_config.read_text(encoding='utf-8'))
+        if config.get('business') is True:
+            from .prime_business import PrimeBusiness
+            business = PrimeBusiness(config, settings.flight['mode'])
     journal = None
     if os.environ.get('PCB_LOG_DISABLED') != '1':
-        journal = PcbLog(settings.vehicle['device_id'], settings.logging['spool'], settings.logging)
+        journal = PcbLog(settings.vehicle['device_id'], settings.logging['spool'], settings.logging,
+                         upload=business.upload if business else None)
     try:
         registry = build_registry(settings, journal)
-        prime_config = args.config.with_name('prime.json')
+        if business:
+            business.start(registry)
         if prime_config.exists():
             from .prime import start_telemetry
             start_telemetry(prime_config, registry.telemetry)

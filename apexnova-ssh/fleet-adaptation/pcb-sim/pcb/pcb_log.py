@@ -21,7 +21,7 @@ def utc_now():
 
 
 class PcbLog:
-    def __init__(self, device, directory, config, *, sinks=None):
+    def __init__(self, device, directory, config, *, sinks=None, upload=None):
         self.device, self.directory, self.config = device, Path(directory), config
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         for partial in self.directory.glob('*.tmp'):
@@ -47,14 +47,14 @@ class PcbLog:
         self.dropped = 0
         self.drop_details = {}
         self.stopping = False
-        self.uploader = BatchUploader(self)
-        if config['upload_url']:
+        self.uploader = BatchUploader(self, upload)
+        if not upload and config['upload_url']:
             self.uploader.credential = Path(config['device_token_file']).read_text(encoding='utf-8').strip()
             if not self.uploader.credential:
                 raise ValueError('PCB 日志设备令牌为空')
         self.writer = threading.Thread(target=self.write_loop, daemon=True)
         self.writer.start()
-        if config['upload_url']:
+        if upload or config['upload_url']:
             self.uploader.start()
 
     def record(self, source, kind, direction, data, *, execution_id=None, action_id=None, event_id=None,
@@ -218,7 +218,7 @@ class PcbLog:
                 path = heapq.heappop(self.sample_batches)
                 if path not in self.batches:
                     continue
-                if path == self.in_flight:
+                if path == self.in_flight or (isinstance(self.in_flight, set) and path in self.in_flight):
                     protected.append(path)
                     continue
                 payload = json.loads(path.read_bytes())

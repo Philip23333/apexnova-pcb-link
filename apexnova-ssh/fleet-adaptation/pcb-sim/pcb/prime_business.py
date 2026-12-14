@@ -1,0 +1,201 @@
+"""Authenticated Prime connections for Registry operations and durable log delivery."""
+import base64
+import copy
+import hmac
+import json
+import logging
+import queue
+import secrets
+import threading
+import time
+from concurrent.futures import Future
+from contextlib import closing
+from uuid import UUID, uuid4
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from websocket import create_connection
+
+LOG = logging.getLogger(__name__)
+
+
+def mac(key, value):
+    return hmac.digest(key, value.encode(), 'sha256')
+
+
+class Session:
+    def __init__(self, socket, channel, device, key):
+        self.socket = socket
+        self.device = device
+        self.lock = threading.Lock()
+        self.sent = self.received = 0
+        nonce = secrets.token_hex(24)
+        self.write('pcb.open', dict(id=device, role='board', nonce=nonce))
+        challenge = self.read('pcb.challenge')['nonce']
+        if len(challenge) != 48 or bytes.fromhex(challenge).hex() != challenge:
+            raise ValueError('Invalid challenge')
+        secret = mac(key, '\n'.join(('pcb-v1', channel, 'board', device, nonce, challenge)))
+        self.up = AESGCM(mac(secret, 'up'))
+        self.down = AESGCM(mac(secret, 'down'))
+        self.write('pcb.auth', dict(proof=mac(secret, 'auth').hex()))
+        if self.receive()['action'] != 'pcb.ready':
+            raise ValueError('Invalid session')
+
+    def read(self, action):
+        envelope = json.loads(self.socket.recv())
+        if envelope['action'] != action:
+            raise ValueError('Unexpected envelope')
+        return envelope['data']
+
+    def write(self, action, data):
+        self.socket.send(json.dumps(dict(action=action, data=data)))
+
+    def send(self, body):
+        payload = json.dumps(dict(body, device_id=self.device), allow_nan=False, separators=(',', ':')).encode()
+        with self.lock:
+            self.sent += 1
+            encrypted = self.up.encrypt(self.sent.to_bytes(12, 'big'), payload, None)
+            try:
+                self.write('pcb.frame', dict(value=base64.b64encode(encrypted).decode()))
+            except Exception:
+                self.socket.shutdown()
+                raise
+
+    def receive(self):
+        value = self.read('pcb.frame')['value']
+        self.received += 1
+        payload = self.down.decrypt(self.received.to_bytes(12, 'big'), base64.b64decode(value), None)
+        body = json.loads(payload)
+        if body['action'] != 'pcb.ready' and body['device_id'] != self.device:
+            raise ValueError('Device mismatch')
+        return body
+
+
+class PrimeBusiness:
+    def __init__(self, config, mode):
+        self.device = config['device_id']
+        self.key = bytes.fromhex(config['key'])
+        self.url = config['url'].rstrip('/')
+        self.mode = mode
+        self.control = self.data = None
+        self.pending = {}
+        self.events = queue.Queue(maxsize=256)
+        self.connected = threading.Event()
+
+    def start(self, registry):
+        if self.device != registry.vehicle['device_id']:
+            raise ValueError('Prime device mismatch')
+        self.registry = registry
+        registry.notify = self.notify
+        for channel in ('control', 'data'):
+            threading.Thread(target=self.connect, args=(channel,), daemon=True, name='prime-' + channel).start()
+        threading.Thread(target=self.publish, daemon=True, name='prime-events').start()
+
+    def connect(self, channel):
+        while True:
+            try:
+                with closing(create_connection(self.url + '/' + channel, timeout=10, redirect_limit=0)) as socket:
+                    session = Session(socket, channel, self.device, self.key)
+                    socket.settimeout(45)
+                    setattr(self, channel, session)
+                    LOG.info('PCB Prime %s ready %s', channel, self.device)
+                    if channel == 'data':
+                        self.connected.set()
+                    while True:
+                        body = session.receive()
+                        if channel == 'control':
+                            session.send(self.command(body))
+                        elif body['action'] == 'pcb.photo.request':
+                            session.send(self.photo(body))
+                        elif pending := self.pending.get(body.get('request_id')):
+                            if not pending.done():
+                                pending.set_result(body)
+            except Exception as error:
+                LOG.warning('PCB Prime %s disconnected: %s', channel, type(error).__name__)
+            finally:
+                setattr(self, channel, None)
+                if channel == 'data':
+                    self.connected.clear()
+                    for pending in tuple(self.pending.values()):
+                        if not pending.done():
+                            pending.set_exception(ConnectionError('Prime disconnected'))
+            time.sleep(3)
+
+    def command(self, body):
+        from .server import Conflict, Unavailable, MAX_REQUEST_BYTES
+        action = body['action']
+        reply = dict(request_id=body['request_id'], status=200)
+        if action == 'pcb.device.query':
+            return dict(reply, action='pcb.device.info', mode=self.mode, active=self.registry.active,
+                        home=self.registry.vehicle.get('home'))
+        reply['action'] = 'pcb.run.ack' if action == 'pcb.run.submit' else 'pcb.run.snapshot'
+        try:
+            run_id = body['run_id']
+            if action == 'pcb.run.submit':
+                pack = body['mission_pack']
+                if pack['run_id'] != run_id or pack['device_id'] != self.device:
+                    raise ValueError('任务包身份不匹配')
+                if len(json.dumps(pack, separators=(',', ':')).encode()) > MAX_REQUEST_BYTES:
+                    raise ValueError('任务包过大')
+                self.registry.start(pack)
+            elif action != 'pcb.run.query':
+                raise ValueError('未知任务请求')
+            with self.registry.lock:
+                run = self.registry.runs.get(run_id)
+                if not run or run['pack']['device_id'] != self.device:
+                    return dict(reply, status=404, error='运行不存在')
+                return dict(reply, snapshot=copy.deepcopy(run))
+        except (Conflict, Unavailable, RuntimeError) as error:
+            return dict(reply, status=409, error=str(error))
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            return dict(reply, status=400, error=str(error))
+
+    def notify(self, run_id, event):
+        try:
+            self.events.put_nowait(dict(action='pcb.run.event', run_id=run_id, event=event))
+        except queue.Full:
+            # Periodic snapshot reconciliation covers gaps while the network is unavailable.
+            pass
+
+    def publish(self):
+        while True:
+            body = self.events.get()
+            session = self.control
+            if session:
+                try:
+                    session.send(body)
+                except Exception as error:
+                    LOG.warning('PCB event deferred: %s', type(error).__name__)
+
+    def photo(self, body):
+        reply = dict(action='pcb.photo.chunk', request_id=body['request_id'])
+        try:
+            run_id = str(UUID(body['run_id']))
+            capture = str(UUID(body['capture_id']))
+            offset = body['offset']
+            with self.registry.lock:
+                run = self.registry.runs[run_id]
+                if run['pack']['device_id'] != self.device or not any(p['capture_id'] == capture for p in run['photos']):
+                    raise KeyError(capture)
+            with (self.registry.root / run_id / (capture + '.jpg')).open('rb') as image:
+                image.seek(offset)
+                chunk = image.read(256 * 1024)
+            return dict(reply, status=200, offset=offset, bytes=base64.b64encode(chunk).decode())
+        except (KeyError, OSError, ValueError, TypeError, OverflowError):
+            return dict(reply, status=404, error='原图不存在')
+
+    def upload(self, batches):
+        if not self.connected.wait(5):
+            raise ConnectionError('Prime data offline')
+        request = str(uuid4())
+        future = Future()
+        self.pending[request] = future
+        try:
+            self.data.send(dict(action='pcb.log.batch', request_id=request, batches=batches))
+            reply = future.result(timeout=90)
+            if reply['action'] != 'pcb.log.ack' or reply['status'] != 200:
+                raise ConnectionError('Prime log status ' + str(reply['status']))
+            return reply['acks']
+        except Exception as error:
+            raise ConnectionError(str(error) or type(error).__name__) from error
+        finally:
+            self.pending.pop(request, None)
