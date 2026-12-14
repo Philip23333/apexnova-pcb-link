@@ -1,0 +1,9 @@
+--- a/gpio_transport.py
++++ b/gpio_transport.py
+@@ -139 +139,5 @@
+-    frame = system_id_frame(seq)
++    return send_frame(fd, system_id_frame(seq))
++
++
++def send_frame(fd, frame):
++    """Emit one allowlisted frame and restore the TX pin, without retries."""

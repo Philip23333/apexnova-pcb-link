@@ -80,6 +80,7 @@ class PrimeBusiness:
         self.pending = {}
         self.events = queue.Queue(maxsize=256)
         self.connected = threading.Event()
+        self.log_lock = threading.Lock()
 
     def start(self, registry):
         if self.device != registry.vehicle['device_id']:
@@ -184,6 +185,10 @@ class PrimeBusiness:
             return dict(reply, status=404, error='原图不存在')
 
     def upload(self, batches):
+        with self.log_lock:
+            return self._upload(batches)
+
+    def _upload(self, batches):
         if not self.connected.wait(5):
             raise ConnectionError('Prime data offline')
         request = str(uuid4())

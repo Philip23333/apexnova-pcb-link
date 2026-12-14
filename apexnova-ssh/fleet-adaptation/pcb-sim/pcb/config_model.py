@@ -180,6 +180,8 @@ def validate_arrival(options):
 
 
 def validate_logging(logging):
+    for field, default in [('idle_window_ms', 5000), ('flush_ms', 2000)]:
+        validate_number('logging.' + field, logging.get(field, default), 100, 10000, True, default)
     windows = logging.get('message_windows_ms', {})
     if not isinstance(windows, dict):
         raise ValueError('logging.message_windows_ms 须为消息类型与窗口长度的对象')

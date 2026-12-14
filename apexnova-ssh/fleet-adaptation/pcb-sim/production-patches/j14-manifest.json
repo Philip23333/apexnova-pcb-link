@@ -1,7 +1,7 @@
 {
   "j14_service.py": {
     "sha256_before": "a1aa0c82e3c19ae5ee632f6397354a452c026db228e164ee55a92d0065ae0ea3",
-    "sha256_after": "04b5036a82a36a5763eb8583933eb83a1ee70dbe00aebe0eacc0ff450282f929"
+    "sha256_after": "2fbfaca0ad6af997f0fbf3c153871a07dca7ae3aa92414dcb719905746820183"
   },
   "j14_telemetry_rx.py": {
     "sha256": "0b526e717be5c31a743be7776d9a22b7e9d1a3f59b28f3ac264a232047c05be9"
@@ -11,5 +11,12 @@
     "minimal.xml": "7d6b681815f92e3478e41b30ccba3a3c1fa480cdefa781f6a1861ca2ec4fcbdb",
     "standard.xml": "530dfa46fa8d25748dbd8985b6984d4ffebfd8485b46963fdf3b6a09f3f63510",
     "VKFly.xml": "7c95ac04aa658aa8a01a0151560a356d33ecacc55f53ea9d4cc68637ce8293ce"
+  },
+  "gpio_transport.py": {
+    "sha256_before": "28bfafa1b5edc47675469bd3f39a6550635b7c6df7c4595f9c975dc253e7e54b",
+    "sha256_after": "ded51a74173db6fb5bf677972b806f1bd18315d4bdad07d4e9dcd24d52a47cac"
+  },
+  "j14_commands.py": {
+    "sha256": "2e689655357775acdb2243f050b3c2f8425cd6aded1526f74a15d9237c449268"
   }
 }

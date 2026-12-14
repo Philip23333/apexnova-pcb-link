@@ -47,6 +47,11 @@ class PcbLog:
         self.dropped = 0
         self.drop_details = {}
         self.stopping = False
+        self.task_active = lambda: False
+        if config.get('log_socket') and not upload:
+            from functools import partial
+            from .log_bridge import exchange
+            upload = partial(exchange, config['log_socket'])
         self.uploader = BatchUploader(self, upload)
         if not upload and config['upload_url']:
             self.uploader.credential = Path(config['device_token_file']).read_text(encoding='utf-8').strip()
@@ -117,6 +122,8 @@ class PcbLog:
 
     def write_loop(self):
         pending = []
+        samples = []
+        next_flush = 0
         while True:
             with self.condition:
                 self.condition.wait_for(lambda: self.stopping, timeout=.2)
@@ -127,7 +134,18 @@ class PcbLog:
                     self.dropped = 0
                 stopping = self.stopping
             now = int((time.monotonic() - self.started) * 1000)
-            ready = pending + self.sampler.collect(items, now, stopping)
+            idle_width = None if self.task_active() else self.config.get('idle_window_ms')
+            ready = list(pending)
+            for row in self.sampler.collect(items, now, stopping, idle_width):
+                if row['kind'] in {'TELEMETRY', 'DIAGNOSTIC'} and not row.get('action_id') and not row.get('related_records'):
+                    if not samples:
+                        next_flush = now + self.config.get('flush_ms', 0)
+                    samples.append(row)
+                else:
+                    ready.append(row)
+            if stopping or now >= next_flush or len(samples) >= self.config['batch_size']:
+                ready.extend(samples)
+                samples.clear()
             for details in drops.values():
                 ready.append(self.diagnostic(now, **details))
             if not pending and not stopping and time.monotonic() - self.last_status >= self.config.get('status_interval_s', 30):

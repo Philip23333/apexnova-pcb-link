@@ -72,7 +72,9 @@ class SharedConfigurationTest(TestCase):
         source = base64.b64decode(remote_source()).decode()
         with TemporaryDirectory() as directory:
             request = json.dumps({'action': 'profiles'}).encode()
-            result = subprocess.run([sys.executable, '-B', '-c', source], input=request,
+            result = subprocess.run([sys.executable, '-B', '-c',
+                                     'import json,sys;exec(json.loads(sys.stdin.buffer.readline()))'],
+                                    input=json.dumps(source).encode() + b'\n' + request,
                                     capture_output=True, cwd=directory, check=True)
         self.assertEqual(json.loads(result.stdout)['value'][0]['id'], 'c12')
 
@@ -98,6 +100,8 @@ class SharedConfigurationTest(TestCase):
             "value = handle(request['action'], request.get('profile'), request.get('payload', {}))", replacement)
         source = ast.unparse(tree)
         request = json.dumps({'action': 'photo', 'payload': {'run_id': run_id, 'photo_id': photo_id}}).encode()
-        output = subprocess.run([sys.executable, '-B', '-c', source], input=request,
+        output = subprocess.run([sys.executable, '-B', '-c',
+                                 'import json,sys;exec(json.loads(sys.stdin.buffer.readline()))'],
+                                input=json.dumps(source).encode() + b'\n' + request,
                                 capture_output=True, check=True).stdout
         self.assertEqual(output, b'JPG\n' + jpeg)

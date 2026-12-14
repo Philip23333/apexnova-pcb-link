@@ -50,6 +50,19 @@ class Registry:
             self.active = interrupted[0]
             threading.Thread(target=self.recover, args=(interrupted,), daemon=True).start()
 
+    def flight_command(self, request):
+        with self.lock:
+            if self.active:
+                raise Conflict('PCB 任务执行期间无法下发观测页指令')
+            if self.telemetry is None:
+                raise Unavailable('J14 飞控通道未启用')
+            if self.journal:
+                self.journal.record('j14', 'DASHBOARD_COMMAND', 'LOCAL', request)
+            result = self.telemetry.command(request)
+            if self.journal:
+                self.journal.record('j14', 'DASHBOARD_COMMAND_RESULT', 'LOCAL', result)
+            return result
+
     def recover(self, interrupted):
         try:
             for run_id in interrupted:
@@ -179,7 +192,7 @@ def handler(registry, token):
         def do_POST(self):
             if not self.authenticated():
                 return
-            if self.path != '/runs':
+            if self.path not in {'/runs', '/flight-command'}:
                 self.respond(404, {'error': '任务接口不存在'})
                 return
             try:
@@ -188,6 +201,9 @@ def handler(registry, token):
                     raise ValueError('任务包大小无效')
                 request_bytes = self.rfile.read(length)
                 body = json.loads(request_bytes)
+                if self.path == '/flight-command':
+                    self.respond(200, registry.flight_command(body))
+                    return
                 run = registry.start(body['mission_pack'])
                 with registry.lock:
                     if registry.journal:
@@ -205,6 +221,10 @@ def handler(registry, token):
                 self.respond(409, {'error': str(error)})
             except Unavailable as error:
                 self.respond(503, {'error': str(error)})
+            except ConnectionError as error:
+                self.respond(503, {'error': str(error)})
+            except RuntimeError as error:
+                self.respond(409, {'error': str(error)})
             except (KeyError, AttributeError, ValueError, TypeError) as error:
                 self.respond(400, {'error': str(error)})
 
@@ -281,8 +301,13 @@ def main():
                          upload=business.upload if business else None)
     try:
         registry = build_registry(settings, journal)
+        if journal:
+            journal.task_active = lambda: registry.active is not None
         if business:
             business.start(registry)
+            if config.get('log_socket'):
+                from .log_bridge import start_bridge
+                start_bridge(config['log_socket'], business.device, business.upload)
         if prime_config.exists():
             from .prime import start_telemetry
             start_telemetry(prime_config, registry.telemetry)

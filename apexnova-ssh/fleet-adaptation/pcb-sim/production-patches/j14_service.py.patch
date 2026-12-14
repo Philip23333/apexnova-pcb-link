@@ -1,24 +1,73 @@
 --- a/j14_service.py
 +++ b/j14_service.py
-@@ -12,7 +12,8 @@
- import time
- 
- from gpio_transport import acquire_pair, sample_worker, send_system_id, system_id_frame, verify_chip
+@@ -1 +1 @@
+-"""Local J14 telemetry service. Transmission requires an explicit system-ID read."""
++"""Local J14 telemetry service. Transmission accepts fixed queries and confirmed idle motor tests."""
+@@ -14,2 +14,4 @@
+-from gpio_transport import acquire_pair, sample_worker, send_system_id, system_id_frame, verify_chip
 -from j14_telemetry_rx import BIT_NS, UartReceiver, records
++from gpio_transport import acquire_pair, sample_worker, send_frame, verify_chip
 +from j14_telemetry_rx import BIT_NS, UartReceiver
 +from j14_frames import records
- 
- 
- SOCKET_PATH = "/run/j14-gpio/control.sock"
-@@ -201,6 +202,11 @@
-             self.send(conn, {"ok": False, "error": "unknown operation"}, close=True)
- 
-     def handle_record(self, rec):
++from j14_commands import command_frame, matches_reply, validate_request
+@@ -33 +35 @@
+-    frame = system_id_frame(pending["sequence"])
++    frame = pending["frame"]
+@@ -61 +63 @@
+-            if is_identity_reply(rec) and rec["rx_monotonic_ns"] >= pending["end_ns"] - BIT_NS:
++            if matches_reply(rec, pending["request"]) and rec["rx_monotonic_ns"] >= pending["end_ns"] - BIT_NS:
+@@ -150 +152,7 @@
+-    def start_query(self, conn):
++    def start_query(self, conn, request=None):
++        request = {"command": "read-system-id"} if request is None else request
++        try:
++            validate_request(request)
++        except (ValueError, TypeError) as exc:
++            self.send(conn, {"ok": False, "error": str(exc)}, close=True)
++            return
+@@ -156,0 +165,4 @@
++        if not error and request['command'] == 'motor-test':
++            mode = self.heartbeat.get('base_mode')
++            if type(mode) is not int or mode & 128:
++                error = '电机自检要求飞控未解锁'
+@@ -170 +182,2 @@
+-                sent = send_system_id(self.tx, sequence)
++                frame = command_frame(request, sequence)
++                sent = send_frame(self.tx, frame)
+@@ -178 +191 @@
+-        self.pending = {"client": conn, "end_ns": sent["end_ns"],
++        self.pending = {"frame": frame, "request": request, "client": conn, "end_ns": sent["end_ns"],
+@@ -186 +199 @@
+-            message = conn.recv(80)
++            message = conn.recv(1024)
+@@ -199,0 +213,7 @@
++        elif message.startswith(b'{'):
++            try:
++                request = json.loads(message)
++            except ValueError:
++                self.send(conn, {'ok': False, 'error': '指令 JSON 无效'}, close=True)
++                return
++            self.start_query(conn, request)
+@@ -203,0 +224,5 @@
 +        if rec.get("msg") == "DIAGNOSTIC":
 +            for conn, (state, _) in list(self.clients.items()):
 +                if state == "watch":
 +                    self.send(conn, rec)
 +            return
-         if (rec["sys"], rec["comp"]) != (1, 1):
-             return
-         name = rec["msg"]
+@@ -212 +237,7 @@
+-        if (pending and is_identity_reply(rec)
++        if (pending and rec.get('msg') == 'COMMAND_ACK'
++                and rec.get('command') == (pending['request'].get('motor_command', 209) if pending['request']['command'] == 'motor-test' else 512)
++                and rec.get('target_system', 0) in (0, 255)
++                and rec.get('target_component', 0) in (0, 190)
++                and pending['end_ns'] - BIT_NS <= rec['rx_monotonic_ns'] <= pending['deadline']):
++            pending['ack'] = rec
++        if (pending and matches_reply(rec, pending["request"])
+@@ -236 +267 @@
+-        self.last_response = dict(rec, ok=True, request_seq=pending["sequence"], wire_request_confirmed=True,
++        self.last_response = dict(rec, ok=rec.get("msg") != "COMMAND_ACK" or rec.get("result") == 0, request_seq=pending["sequence"], wire_request_confirmed=True,
+@@ -268,0 +300 @@
++            pending = self.pending
+@@ -272 +304 @@
+-                             "tx_check": self.last_tx_check}, close=True)
++                             "tx_check": self.last_tx_check, "ack": pending.get("ack")}, close=True)

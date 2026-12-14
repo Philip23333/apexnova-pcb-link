@@ -2,6 +2,7 @@
 import json
 import math
 import socket
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -12,6 +13,37 @@ MAX_STATUS_BYTES = 64 * 1024
 class J14Telemetry:
     def __init__(self, config):
         self.config = config
+        self.command_lock = threading.Lock()
+
+    def command(self, request):
+        from .j14_commands import validate_request
+        validate_request(request)
+        if not self.config['enabled']:
+            raise RuntimeError('J14 飞控通道未启用')
+        if not self.command_lock.acquire(blocking=False):
+            raise RuntimeError('已有飞控指令执行中')
+        try:
+            if request['command'] == 'motor-test':
+                snapshot = self.snapshot()
+                if not snapshot['connected'] or snapshot.get('values', {}).get('armed') is not False:
+                    raise RuntimeError('电机自检要求新鲜心跳且飞控未解锁')
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
+                    channel.settimeout(5)
+                    channel.connect(str(self.config['socket']))
+                    channel.sendall(json.dumps(request).encode())
+                    data, _, flags, _ = channel.recvmsg(MAX_STATUS_BYTES)
+                if flags & socket.MSG_TRUNC:
+                    raise ValueError('J14 指令回包超过上限')
+                result = json.loads(data)
+                if not isinstance(result, dict) or type(result.get('ok')) is not bool:
+                    raise ValueError('J14 指令回包无效')
+                return dict(result, command_name=request['command'],
+                            checked_at=datetime.now(timezone.utc).isoformat())
+            except OSError as error:
+                raise ConnectionError('J14 指令连接中断，请核查回执后再操作') from error
+        finally:
+            self.command_lock.release()
 
     def snapshot(self):
         result = dict(enabled=self.config['enabled'], connected=False, state='disabled',

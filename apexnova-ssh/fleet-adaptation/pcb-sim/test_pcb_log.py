@@ -20,6 +20,32 @@ class PcbLogTest(unittest.TestCase):
     def records(self):
         return [row for path in self.directory.glob('*.json') for row in json.loads(path.read_bytes())['records']]
 
+    def test_idle_and_task_windows_preserve_events(self):
+        sampler = WindowSampler(1000)
+        row = dict(source='sensor', direction='RX', data={}, monotonic_time=100)
+        event = dict(row, kind='CHANGE')
+        task = dict(row, execution_id='run')
+        result = sampler.collect([(row, 'gps'), (task, 'gps'), (event, None)], 1100, False, 5000)
+        self.assertEqual(result, [event, task])
+        self.assertEqual(task['data']['window_end_ms'], 1000)
+        self.assertEqual(sampler.collect([], 5000, False), [row])
+        self.assertEqual(row['data']['window_end_ms'], 5000)
+
+    def test_agent_replays_after_bridge_failure(self):
+        from pcb.log_bridge import start_bridge, exchange
+        path = self.directory / 'forward.sock'
+        send = MagicMock(side_effect=[ConnectionError('offline'), [{'accepted_count': 1}]])
+        bridge = start_bridge(path, 'SIM1', send)
+        self.addCleanup(bridge.close)
+        group = [{'device_id': 'SIM1'}]
+        with self.assertRaises(ValueError):
+            exchange(path, group)
+        self.assertEqual(exchange(path, group), [{'accepted_count': 1}])
+        self.assertEqual(send.call_count, 2)
+        with self.assertRaises(ValueError):
+            exchange(path, [{'device_id': 'other'}])
+        self.assertEqual(send.call_count, 2)
+
     def test_uploader_reuses_connection_and_retries_exact_bytes_after_wrong_ack(self):
         requests = []
         class Handler(BaseHTTPRequestHandler):

@@ -7,13 +7,14 @@ class WindowSampler:
         self.message_windows = message_windows or {}
         self.windows = {}
 
-    def collect(self, items, now, stopping):
+    def collect(self, items, now, stopping, idle_width=None):
         ready = []
         for row, group in items:
             if group is None:
                 ready.append(row)
                 continue
-            width = self.message_windows.get(str(row['data'].get('message_type')), self.width)
+            default = self.width if row.get('execution_id') else idle_width or self.width
+            width = self.message_windows.get(str(row['data'].get('message_type')), default)
             tick = row['monotonic_time'] // width * width
             key = (row['source'], row['direction'], group, row.get('execution_id'), width, tick)
             count = self.windows[key][1] if key in self.windows else 0

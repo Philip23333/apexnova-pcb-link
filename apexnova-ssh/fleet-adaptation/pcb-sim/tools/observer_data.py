@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import urllib.error
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -241,6 +242,24 @@ def active_state(unit):
     return systemd_properties(unit).get('ActiveState', 'unknown')
 
 
+def flight_command(config_path, request):
+    settings = effective_config(read_json(config_path))
+    token = (config_path.parent / settings['service']['token_file']).read_text(encoding='utf-8').strip()
+    query = urllib.request.Request(
+        f"http://127.0.0.1:{settings['service']['port']}/flight-command",
+        data=json.dumps(request).encode(),
+        headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(query, timeout=7) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        with error:
+            message = json.load(error).get('error', 'PCB 指令请求失败')
+        if error.code == 400:
+            raise ValueError(message) from error
+        raise RuntimeError(message) from error
+
+
 def real_flight_telemetry(config_path):
     config = effective_config(read_json(config_path))
     try:
@@ -349,6 +368,14 @@ def handle(action, profile, payload, local=None):
                     lines=lines[-150:])
     if action == 'status':
         return board_status(config)
+    if action == 'telemetry_connection':
+        settings = effective_config(read_json(config))
+        token = (config.parent / settings['service']['token_file']).read_text(encoding='utf-8').strip()
+        return dict(port=settings['service']['port'], token=token, flight_mode=settings['flight']['mode'])
+    if action == 'flight-command':
+        if config is None:
+            raise RuntimeError('此实例未配置 J14 飞控通道')
+        return flight_command(config, payload)
     if action == 'telemetry':
         if config is None:
             return dict(enabled=False, connected=False, state='disabled', messages={})

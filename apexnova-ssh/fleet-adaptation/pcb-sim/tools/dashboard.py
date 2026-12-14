@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .observer import STATIC
 from .observer_data import REAL_PROFILES, handle
+from .ssh_tunnel import TelemetryTunnel
 
 
 ASSETS = Path(__file__).resolve().parent / 'observer'
@@ -45,9 +46,23 @@ class DataSource:
         self.ssh = ['ssh', '-F', str(options.ssh_config), '-T', '-o', 'BatchMode=yes',
                     '-o', 'StrictHostKeyChecking=yes',
                     '-o', 'ConnectTimeout=4', '-o', 'ServerAliveInterval=4',
-                    '-o', 'ServerAliveCountMax=2', options.ssh, REMOTE_COMMAND]
+                    '-o', 'ServerAliveCountMax=2', options.ssh]
         self.source = remote_source()
         self.slots = threading.BoundedSemaphore(REMOTE_LIMIT)
+        self.tunnel = None
+        if not self.local:
+            tunnel_ssh = self.ssh[:-1]
+            identity = getattr(options, 'tunnel_identity', None)
+            if identity is not None:
+                tunnel_ssh += ['-i', str(identity)]
+            tunnel_ssh += self.ssh[-1:]
+            self.tunnel = TelemetryTunnel(tunnel_ssh,
+                lambda: self.remote_get('telemetry_connection', 'c12', {}), options.tunnel_port)
+            self.tunnel.start()
+
+    def close(self):
+        if self.tunnel:
+            self.tunnel.close()
 
     def get(self, action, profile=None, payload=None):
         payload = payload or {}
@@ -55,13 +70,20 @@ class DataSource:
             raise LookupError('PCB 实例不存在')
         if self.local:
             return handle(action, profile, payload, self.local)
+        if action == 'telemetry':
+            return self.tunnel.snapshot()
+        if action == 'flight-command':
+            return self.tunnel.command(payload)
+        return self.remote_get(action, profile, payload)
+
+    def remote_get(self, action, profile, payload):
         request = json.dumps(dict(action=action, profile=profile, payload=payload)).encode()
         with self.slots:
             attempts = 2 if action in {'runs', 'run', 'photo', 'config', 'trace', 'service', 'status', 'telemetry'} else 1
             result = None
             for _ in range(attempts):
                 try:
-                    result = subprocess.run(self.ssh, input=self.source + request, capture_output=True,
+                    result = subprocess.run(self.ssh + [REMOTE_COMMAND], input=self.source + request, capture_output=True,
                                             timeout=90 if action == 'photo' else 12,
                                             creationflags=CREATE_NO_WINDOW)
                 except subprocess.TimeoutExpired:
@@ -141,24 +163,28 @@ def handler(source, port):
             if not self.allowed_host():
                 return
             url = urlsplit(self.path)
-            if url.path != '/api/config':
+            if url.path not in {'/api/config', '/api/flight-command'}:
                 self.respond(404, {'error': '接口不存在'})
                 return
             if (self.headers.get('Origin') != 'http://' + self.headers['Host']
                     or self.headers.get('X-PCB-Dashboard') != csrf):
-                self.respond(403, {'error': '请在本机观测页提交配置'})
+                self.respond(403, {'error': '请在本机观测页提交操作'})
                 return
             try:
                 count = int(self.headers.get('Content-Length', '0'))
                 if not 0 < count <= 16384:
                     raise ValueError('配置请求大小无效')
                 data = json.loads(self.rfile.read(count))
-                if not isinstance(data, dict) or {'revision', 'changes'} != data.keys():
+                if url.path == '/api/flight-command':
+                    from pcb.j14_commands import validate_request
+                    validate_request(data)
+                elif not isinstance(data, dict) or {'revision', 'changes'} != data.keys():
                     raise ValueError('配置提交格式无效')
             except (ValueError, TypeError) as error:
                 self.respond(400, {'error': str(error)})
                 return
-            self.call('save', parse_qs(url.query).get('profile', [''])[0], data)
+            action = 'flight-command' if url.path == '/api/flight-command' else 'save'
+            self.call(action, parse_qs(url.query).get('profile', [''])[0], data)
 
         def call(self, action, profile, payload, transform=lambda value: value):
             try:
@@ -190,6 +216,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=5196)
     parser.add_argument('--ssh', default='c12-board')
+    parser.add_argument('--tunnel-port', type=int, default=19491)
+    tunnel_identity = Path.home() / '.ssh' / 'c12' / 'id_ed25519_c12_tunnel'
+    parser.add_argument('--tunnel-identity', type=Path,
+                        default=tunnel_identity if tunnel_identity.is_file() else None)
     parser.add_argument('--ssh-config', type=Path,
                         default=Path.home() / '.ssh' / 'c12' / 'config')
     parser.add_argument('--data', type=Path, help='PCB runs directory for a locally installed service')
@@ -199,9 +229,15 @@ def main():
         parser.error('SSH 目标无效')
     if options.data and not options.data.is_dir():
         parser.error('PCB 运行记录目录不存在')
-    server = ThreadingHTTPServer(('127.0.0.1', options.port), handler(DataSource(options), options.port))
-    print(f'http://127.0.0.1:{options.port}/', flush=True)
-    server.serve_forever()
+    if not 1 <= options.tunnel_port <= 65535:
+        parser.error('隧道端口必须在 1 到 65535 之间')
+    source = DataSource(options)
+    try:
+        with ThreadingHTTPServer(('127.0.0.1', options.port), handler(source, options.port)) as server:
+            print(f'http://127.0.0.1:{options.port}/', flush=True)
+            server.serve_forever()
+    finally:
+        source.close()
 
 
 if __name__ == '__main__':

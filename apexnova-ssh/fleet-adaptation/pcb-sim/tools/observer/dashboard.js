@@ -42,6 +42,7 @@ const state = {
   run: null, trace: [], earlier: [], cursor: null, config: null, service: [], photoLimit: 12,
   board: null, boardCheckedAt: 0,
   telemetry: null, telemetryReceivedAt: 0,
+  commandPending: false, motorRequest: null,
 };
 
 function node(tag, text, css) {
@@ -117,19 +118,21 @@ function renderBoardStatus(status) {
 }
 
 function renderTelemetry(payload) {
-  const elapsed = (Date.now() - state.telemetryReceivedAt) / 1000;
-  const age = (message) => Number.isFinite(message?.age_s) ? message.age_s + elapsed : null;
+  const elapsed = (performance.now() - state.telemetryReceivedAt) / 1000;
+  const snapshotFresh = elapsed <= payload.max_age_s;
+  const age = (message) => Number.isFinite(message?.age_s) ? message.age_s : null;
   const fresh = (name) => {
     const message = payload.messages?.[name];
-    return message?.fresh && age(message) <= payload.max_age_s;
+    return message?.fresh && snapshotFresh;
   };
   const connected = payload.connected && fresh('HEARTBEAT');
   const labels = {disabled: '未启用', unavailable: '无法读取', stale: '心跳过期', connected: '已连接'};
   $('flight-state').textContent = connected ? '已连接' :
-    labels[payload.connected ? 'stale' : payload.state] || '未知';
+    (payload.connected ? '观测快照过期' : labels[payload.state]) || '未知';
   $('flight-state').dataset.state = connected ? 'active' : 'inactive';
   $('flight-updated').textContent = '采样时间 ' + format(payload.checked_at) +
-    ' · 心跳距今 ' + (age(payload.messages?.HEARTBEAT)?.toFixed(1) ?? '—') + ' s';
+    ' · 采样时心跳年龄 ' + (age(payload.messages?.HEARTBEAT)?.toFixed(1) ?? '—') +
+    ' s · 快照收到 ' + elapsed.toFixed(1) + ' s 前';
   const taskMode = {simulation: '仿真飞控', real: '真实飞控'}[payload.task_flight_mode] || '未知';
   $('flight-link').textContent = '飞控 → J14 GPIO → j14-gpio.service → PCB 调度器 → 观测页' +
     ' · 任务飞控来源 ' + taskMode + (payload.error ? ' · ' + payload.error : '');
@@ -158,7 +161,8 @@ function renderTelemetry(payload) {
     const data = message.data;
     const cells = [button(name, () => inspect('真实飞控 · ' + name, message)),
       node('span', data.sys + ' / ' + data.comp), node('span', age(message)?.toFixed(1) + ' s'),
-      node('span', payload.rx_frames?.[name] ?? '—'), node('span', fresh(name) ? '新鲜' : '已过期')];
+      node('span', payload.rx_frames?.[name] ?? '—'),
+      node('span', fresh(name) ? '新鲜' : snapshotFresh ? '已过期' : '快照过期')];
     cells.forEach((cell) => row.insertCell().append(cell));
     return row;
   });
@@ -170,6 +174,124 @@ function renderTelemetry(payload) {
     rows.push(row);
   }
   $('flight-messages').replaceChildren(...rows);
+  renderCommandAvailability();
+}
+
+const commandNames = {
+  'read-system-id': '读取系统编号', 'read-version': '读取飞控版本',
+  'read-home': '读取 HOME 点', 'motor-test': '电机自检',
+};
+
+function motorParameters(command) {
+  return command === 209 ? '0% 油门 · 1 秒' : '厂商怠速 · 1 秒';
+}
+
+function commandReadiness() {
+  const payload = state.telemetry;
+  const heartbeat = payload?.messages?.HEARTBEAT;
+  const elapsed = (performance.now() - state.telemetryReceivedAt) / 1000;
+  const connected = Boolean(payload?.connected && heartbeat?.fresh &&
+    heartbeat.age_s + elapsed <= payload.max_age_s);
+  return {connected, motor: connected && payload.values?.armed === false && !state.commandPending};
+}
+
+function renderCommandAvailability() {
+  const ready = commandReadiness();
+  document.querySelectorAll('[data-flight-command]').forEach((item) => {
+    item.disabled = !ready.connected || state.commandPending;
+  });
+  $('motor-test').disabled = !ready.motor;
+  $('motor-number').disabled = state.commandPending;
+  $('motor-command').disabled = state.commandPending;
+  $('motor-availability').textContent = state.commandPending ? '指令执行中' :
+    !ready.connected ? '等待新鲜飞控心跳' : state.telemetry.values?.armed !== false ? '需要飞控未解锁' : '飞控未解锁';
+  $('motor-confirm-send').disabled = !ready.motor || !$('motor-confirm-ready').checked ||
+    state.motorRequest?.profile !== state.profile;
+  $('motor-confirm-state').textContent = ready.motor ? '执行前将再次检查飞控状态' : $('motor-availability').textContent;
+}
+
+async function sendFlightCommand(request) {
+  if (state.commandPending) return;
+  const generation = state.generation;
+  state.commandPending = true;
+  renderCommandAvailability();
+  $('flight-command-status').textContent = commandNames[request.command] + ' · 正在等待飞控回执';
+  $('flight-command-status').dataset.error = 'false';
+  $('flight-command-detail').hidden = true;
+  try {
+    const result = await api('flight-command', {}, {
+      method: 'POST', headers: {'Content-Type': 'application/json', 'X-PCB-Dashboard': state.csrf},
+      body: JSON.stringify(request),
+    });
+    if (generation !== state.generation) return;
+    const ackResults = {0: '飞控已接受', 1: '暂时拒绝', 2: '拒绝', 3: '不支持', 4: '失败', 5: '执行中', 6: '已取消'};
+    const errors = {
+      'software UART timing interrupted; no retransmission': 'J14 软件串口发送时序中断，请核查回执后再操作',
+      'idle-only timing rehearsal failed; no query emitted': 'J14 发送时序检查失败，本次未发出指令',
+      'request and matching response not both verified': '等待飞控匹配回包超时',
+      'a query is pending or just finished': '上一条指令执行中或刚结束，请稍后操作',
+      'no fresh heartbeat from system 1, component 1': '缺少飞控 1/1 的新鲜心跳',
+    };
+    const wireConfirmed = result.wire_request_confirmed || result.tx_check?.wire_request_confirmed;
+    const acceptedWithoutData = wireConfirmed && result.ack?.result === 0 && !result.ok;
+    const outcome = acceptedWithoutData ? '飞控已接受，等待查询数据超时' :
+      result.ok ? (result.msg === 'COMMAND_ACK' ? ackResults[result.result] : '已收到飞控回包') :
+        errors[result.error] || result.error || ('飞控回执 · ' + (ackResults[result.result] || result.result));
+    $('flight-command-status').textContent = commandNames[request.command] + ' · ' + outcome +
+      (request.motor ? ' · 指令 ' + request.motor_command + ' · 电机 ' + request.motor +
+        ' · ' + motorParameters(request.motor_command) : '') +
+      (wireConfirmed ? ' · J14 发送波形已确认' : '');
+    $('flight-command-status').dataset.error = String(!result.ok);
+    $('flight-command-result').textContent = JSON.stringify(result, null, 2);
+    $('flight-command-detail').hidden = false;
+    if (request.command !== 'motor-test' && result.ok) $('flight-command-detail').open = true;
+  } catch (error) {
+    if (generation === state.generation) {
+      $('flight-command-status').textContent = commandNames[request.command] + ' · ' + error.message;
+      $('flight-command-status').dataset.error = 'true';
+    }
+  } finally {
+    state.commandPending = false;
+    renderCommandAvailability();
+    refreshTelemetry();
+  }
+}
+
+document.querySelectorAll('[data-flight-command]').forEach((item) => {
+  item.addEventListener('click', () => sendFlightCommand({command: item.dataset.flightCommand}));
+});
+$('motor-number').replaceChildren(...Array.from({length: 4}, (_, index) =>
+  new Option('电机 ' + (index + 1), String(index + 1))));
+$('motor-command').addEventListener('change', () => {
+  $('motor-parameters').textContent = '单电机 · ' + motorParameters(Number($('motor-command').value));
+});
+$('motor-test').addEventListener('click', () => {
+  if (!commandReadiness().motor) return;
+  state.motorRequest = {profile: state.profile, motor: Number($('motor-number').value),
+    motor_command: Number($('motor-command').value)};
+  $('motor-confirm-summary').textContent = '向 NJ535S 电机 ' + state.motorRequest.motor +
+    ' 下发指令 ' + state.motorRequest.motor_command + '，' + motorParameters(state.motorRequest.motor_command) + '。';
+  $('motor-confirm-ready').checked = false;
+  renderCommandAvailability();
+  $('motor-confirm').showModal();
+});
+$('motor-confirm-ready').addEventListener('change', renderCommandAvailability);
+$('motor-confirm-cancel').addEventListener('click', () => $('motor-confirm').close());
+$('motor-confirm').addEventListener('close', () => { state.motorRequest = null; });
+$('motor-confirm-send').addEventListener('click', () => {
+  if (!commandReadiness().motor || !$('motor-confirm-ready').checked ||
+      state.motorRequest?.profile !== state.profile) return;
+  const request = {command: 'motor-test', motor: state.motorRequest.motor,
+    motor_command: state.motorRequest.motor_command, confirmed: true};
+  $('motor-confirm').close();
+  sendFlightCommand(request);
+});
+for (const [id, name] of [['flight-health', 'SYS_STATUS'], ['flight-outputs', 'SERVO_OUTPUT_RAW']]) {
+  $(id).addEventListener('click', async () => {
+    await loadTelemetry(state.generation);
+    inspect(name === 'SYS_STATUS' ? '飞控健康状态' : '电机 PWM 输出',
+      state.telemetry?.messages?.[name] || {error: '尚未收到此消息'});
+  });
 }
 
 async function loadTelemetry(generation) {
@@ -181,7 +303,7 @@ async function loadTelemetry(generation) {
   }
   if (generation !== state.generation) return;
   state.telemetry = payload;
-  state.telemetryReceivedAt = Date.now();
+  state.telemetryReceivedAt = performance.now();
   renderTelemetry(payload);
 }
 
@@ -638,6 +760,10 @@ $("profile").addEventListener("change", () => {
   state.board = null;
   state.boardCheckedAt = 0;
   state.telemetry = null;
+  $('motor-confirm').close();
+  $('flight-command-status').textContent = '选择指令后显示回执';
+  $('flight-command-detail').hidden = true;
+  renderCommandAvailability();
   $('flight-values').replaceChildren();
   $('flight-messages').replaceChildren();
   $('flight-state').textContent = '读取中';

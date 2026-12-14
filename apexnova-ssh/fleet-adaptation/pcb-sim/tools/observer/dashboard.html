@@ -39,9 +39,28 @@
     </div>
     <p id="flight-link" class="notice"></p>
     <dl id="flight-values" class="board-grid"></dl>
+    <section class="flight-commands" aria-label="飞控指令">
+      <div class="section-head"><h2>飞控指令</h2><p>查询通过 J14 下发，回执在下方显示</p></div>
+      <div class="actions">
+        <button class="button" type="button" data-flight-command="read-system-id" disabled>读取系统编号</button>
+        <button class="button" type="button" data-flight-command="read-version" disabled>读取飞控版本</button>
+        <button class="button" type="button" data-flight-command="read-home" disabled>读取 HOME 点</button>
+        <button class="button" id="flight-health" type="button">查看健康状态</button>
+        <button class="button" id="flight-outputs" type="button">查看电机输出</button>
+      </div>
+      <div class="motor-controls">
+        <label>测试指令<select id="motor-command"><option value="209">209 · DO_MOTOR_TEST（已实测）</option><option value="310">310 · ACTUATOR_TEST</option></select></label>
+        <label>电机编号<select id="motor-number"></select></label>
+        <span id="motor-parameters">单电机 · 0% 油门 · 1 秒</span>
+        <button class="button" id="motor-test" type="button" disabled>电机自检…</button>
+        <span id="motor-availability">等待飞控心跳</span>
+      </div>
+      <p id="flight-command-status" role="status">选择指令后显示回执</p>
+      <details id="flight-command-detail" hidden><summary>查看指令回执</summary><pre id="flight-command-result"></pre></details>
+    </section>
     <div class="section-head"><h2>接收消息</h2><p>点击消息查看字段与序号</p></div>
     <div class="scroll"><table>
-      <thead><tr><th>消息</th><th>来源</th><th>数据距今</th><th>累计接收</th><th>状态</th></tr></thead>
+      <thead><tr><th>消息</th><th>来源</th><th>采样时年龄</th><th>累计接收</th><th>状态</th></tr></thead>
       <tbody id="flight-messages"></tbody>
     </table></div>
   </section>
@@ -119,6 +138,17 @@
   <pre id="inspector-json" hidden></pre>
   <img id="inspector-image" alt="" hidden>
   <p id="inspector-caption"></p>
+</dialog>
+<dialog id="motor-confirm" aria-labelledby="motor-confirm-title">
+  <h2 id="motor-confirm-title">确认电机自检</h2>
+  <p id="motor-confirm-summary"></p>
+  <p>测试可能使电机转动。请拆除螺旋桨、固定机体，并让人员远离电机。</p>
+  <label class="motor-ack"><input id="motor-confirm-ready" type="checkbox">已拆桨并确认周围安全</label>
+  <p id="motor-confirm-state" role="status"></p>
+  <div class="actions">
+    <button class="button" id="motor-confirm-cancel" type="button">取消</button>
+    <button class="button primary" id="motor-confirm-send" type="button" disabled>确认并下发</button>
+  </div>
 </dialog>
 </body>
 </html>
