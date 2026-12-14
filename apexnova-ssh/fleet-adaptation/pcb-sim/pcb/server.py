@@ -264,6 +264,10 @@ def main():
         journal = PcbLog(settings.vehicle['device_id'], settings.logging['spool'], settings.logging)
     try:
         registry = build_registry(settings, journal)
+        prime_config = args.config.with_name('prime.json')
+        if prime_config.exists():
+            from .prime import start_telemetry
+            start_telemetry(prime_config, registry.telemetry)
         if journal and settings.flight['j14']['enabled']:
             from .j14_logging import observe_j14
             threading.Thread(target=observe_j14, args=(settings.flight['j14'], journal), daemon=True).start()

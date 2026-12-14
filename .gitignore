@@ -6,6 +6,7 @@ node_modules/
 *.pem
 *.key
 /apexnova-ssh/fleet-adaptation/pcb-sim/token
+/apexnova-ssh/fleet-adaptation/pcb-sim/prime.json
 /apexnova-ssh/fleet-adaptation/pcb-sim/runs/
 /apexnova-ssh/fleet-adaptation/platform-camera/camera-config.json
 /apexnova-ssh/fleet-adaptation/platform-camera/device-media-config.json
