@@ -19,6 +19,9 @@ def load_service(args):
     directory = args.config.resolve().parent
     flight['j14']['socket'] = directory / flight['j14']['socket']
     device = service['device_id']
+    prime = directory / 'prime.json'
+    if prime.exists() and json.loads(prime.read_text(encoding='utf-8'))['device_id'] != device:
+        raise ValueError('调度设备编号与 Prime 注册号不一致')
     data = args.data or directory / service['data']
     token_file = args.token_file or directory / service['token_file']
     host = service['host']
@@ -30,8 +33,6 @@ def load_service(args):
     vehicle = dict(device_id=device, home=flight.get('home'))
     sitl_port = None
     if flight['mode'] == 'simulation':
-        if not device.startswith('SIM'):
-            raise ValueError('仿真飞行须使用 SIM 设备编号')
         runtime_file = args.runtime or directory / flight['runtime_file']
         runtime = json.loads(runtime_file.read_text(encoding='utf-8-sig'))
         sitl_port = args.sitl_port if args.sitl_port is not None else flight['sitl_port']

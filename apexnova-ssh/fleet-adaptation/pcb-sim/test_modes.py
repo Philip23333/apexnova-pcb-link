@@ -44,6 +44,22 @@ class ModesTest(TestCase):
         self.assertEqual((settings.flight['mode'], settings.gimbal['mode']), ('simulation', 'simulation'))
         self.assertEqual(settings.gimbal['camera_topic'], '/image')
 
+    def test_registered_aircraft_uses_one_id_for_prime_and_sitl(self):
+        device = 'ANTED1U1CF083F17CFE'
+        prime = self.root / 'prime.json'
+        prime.write_text(json.dumps({'device_id': device}))
+        with self.assertRaisesRegex(ValueError, 'Prime'):
+            self.settings()
+        self.config['service']['device_id'] = device
+        with self.assertRaisesRegex(ValueError, '运行时'):
+            self.settings()
+        runtime = json.loads(self.runtime.read_text())
+        runtime['vehicles'][0]['device_id'] = device
+        self.runtime.write_text(json.dumps(runtime))
+        settings = self.settings()
+        self.assertEqual(settings.vehicle['device_id'], device)
+        self.assertEqual(settings.flight['mode'], 'simulation')
+
     def test_simulation_only_uses_the_dedicated_sitl_endpoint(self):
         self.config['flight']['sitl_port'] = 5762
         with self.assertRaisesRegex(ValueError, '专用'):
