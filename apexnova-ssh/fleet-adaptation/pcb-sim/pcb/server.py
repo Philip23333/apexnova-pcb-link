@@ -16,6 +16,7 @@ from .mission import Mission, MissionDeps, RunContext, validate
 from .camera_port import ConfiguredCameraFactory
 from .pcb_log import PcbLog
 from .j14 import J14Telemetry
+from . import motor_photo_test
 
 
 MAX_REQUEST_BYTES = 128 * 1024
@@ -26,6 +27,7 @@ TERMINAL = {'SUCCEEDED', 'FAILED'}
 
 class Registry:
     def __init__(self, settings, create_mission, cameras, preflight, journal=None, telemetry=None):
+        self.settings = settings
         self.vehicle, self.root = settings.vehicle, settings.data
         self.max_waypoints = settings.max_waypoints
         self.arrival = settings.arrival
@@ -108,10 +110,15 @@ class Registry:
                 if existing['pack'] != pack:
                     raise Conflict('运行 ID 已用于其他任务包')
                 return existing
-            singles, segments = validate(pack, self.vehicle['device_id'], self.max_waypoints)
             if self.active:
                 raise Conflict('该设备正在执行 PCB 任务')
-            self.preflight(singles, segments)
+            if pack.get('kind') == motor_photo_test.KIND:
+                if self.journal is None or self.telemetry is None:
+                    raise Unavailable('电机拍照测试要求日志与 J14 通道')
+                singles, segments = motor_photo_test.preflight(pack, self.settings), {}
+            else:
+                singles, segments = validate(pack, self.vehicle['device_id'], self.max_waypoints)
+                self.preflight(singles, segments)
             directory = self.root / run_id
             directory.mkdir()
             self.runs[run_id] = dict(pack=pack, status='QUEUED', events=[], photos=[])
@@ -204,6 +211,8 @@ def handler(registry, token):
                 if self.path == '/flight-command':
                     self.respond(200, registry.flight_command(body))
                     return
+                if body['mission_pack'].get('kind') == motor_photo_test.KIND:
+                    raise ValueError('电机拍照测试仅允许通过 Prime 提交')
                 run = registry.start(body['mission_pack'])
                 with registry.lock:
                     if registry.journal:
@@ -255,6 +264,7 @@ def build_registry(settings, journal=None):
         return Flight(*args, journal=journal, run_id=run_id, options=settings.flight)
 
     cameras = ConfiguredCameraFactory(settings.gimbal)
+    telemetry = J14Telemetry(settings.flight['j14'])
 
     def create_mission(context):
         real = settings.gimbal['mode'] == 'real'
@@ -263,10 +273,11 @@ def build_registry(settings, journal=None):
                            cameras=cameras,
                            pose_wait_s=settings.gimbal['c12']['pose_wait_s'] if real else settings.gimbal['pose_wait_s'],
                            timings=settings.mission)
+        if context.pack.get('kind') == motor_photo_test.KIND:
+            return motor_photo_test.MotorPhotoTest(context, deps, telemetry)
         return Mission(context, deps)
 
-    return Registry(settings, create_mission, cameras, preflight, journal,
-                    J14Telemetry(settings.flight['j14']))
+    return Registry(settings, create_mission, cameras, preflight, journal, telemetry)
 
 
 def main():
@@ -294,7 +305,8 @@ def main():
         config = json.loads(prime_config.read_text(encoding='utf-8'))
         if config.get('business') is True:
             from .prime_business import PrimeBusiness
-            business = PrimeBusiness(config, settings.flight['mode'])
+            business = PrimeBusiness(config, settings.flight['mode'], settings.logging)
+    bridge_path = settings.logging.pop('log_socket', '')
     journal = None
     if os.environ.get('PCB_LOG_DISABLED') != '1':
         journal = PcbLog(settings.vehicle['device_id'], settings.logging['spool'], settings.logging,
@@ -305,9 +317,11 @@ def main():
             journal.task_active = lambda: registry.active is not None
         if business:
             business.start(registry)
-            if config.get('log_socket'):
+            bridge_path = bridge_path or config.get('log_socket')
+            if bridge_path:
                 from .log_bridge import start_bridge
-                start_bridge(config['log_socket'], business.device, business.upload)
+                start_bridge(bridge_path, business.device, business.upload,
+                             read_timeout=settings.logging['bridge_read_timeout_s'])
         if prime_config.exists():
             from .prime import start_telemetry
             start_telemetry(prime_config, registry.telemetry)

@@ -14,7 +14,7 @@ from .c12_ftp import download
 from webcontrol.control import HardwareDriver
 
 from pcb.pcb_log import PcbLog
-from pcb.config_model import defaults, merge, validate_logging, validate_number
+from pcb.config_model import defaults, load_profile, merge, validate_logging, validate_number
 from pcb.c12_task_protocol import PROTOCOL_VERSION, REQUEST_LINE_BYTES, decode_request, encode
 
 
@@ -315,7 +315,7 @@ class MissionDriver(HardwareDriver):
 
 
 def main():
-    config = json.loads(Path(os.environ['PCB_C12_AGENT_CONFIG']).read_text(encoding='utf-8'))
+    config = load_profile(Path(os.environ['PCB_C12_AGENT_CONFIG']), agent=True)
     agent.main(driver_factory=lambda: MissionDriver(config))
 
 

@@ -175,6 +175,26 @@ class PcbLogTest(unittest.TestCase):
         self.assertEqual((samples[2]['count'], samples[2]['value']), (1, 15))
         self.assertEqual(next(record for record in records if record['kind'] == 'ARRIVED')['run_event_id'], 4)
 
+    def test_group_limits_apply_before_upload_and_allow_first_batch(self):
+        self.config.update(batch_size=1, group_max_batches=2, group_max_bytes=196608)
+        log = PcbLog('SIM1', self.directory, self.config, sinks=[])
+        for point in range(4):
+            log.record('mission', 'ARRIVED', 'LOCAL', {'point': point})
+        log.close()
+        sizes = []
+
+        def send(group):
+            sizes.append(len(group))
+            return [dict(batch_id=batch['batch_id'], session_id=batch['session_id'],
+                         device_id='SIM1', accepted_count=1) for batch in group]
+
+        log.uploader.upload = send
+        self.assertTrue(log.upload_once())
+        self.config['group_max_bytes'] = 1
+        self.assertTrue(log.upload_once())
+        self.assertEqual(sizes, [2, 1])
+        self.assertEqual(len(log.batches), 1)
+
     def test_wrong_ack_retains_exact_old_batch_after_restart(self):
         initial = PcbLog('SIM1', self.directory, self.config)
         initial.record('mission', 'SHUTTER', 'LOCAL', {'point': 'P1'}, raw=b'\xff\x00')

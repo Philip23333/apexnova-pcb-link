@@ -15,6 +15,8 @@ from uuid import UUID, uuid4
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from websocket import create_connection
 
+from .config_model import LOG_DEFAULTS
+
 LOG = logging.getLogger(__name__)
 
 
@@ -71,7 +73,8 @@ class Session:
 
 
 class PrimeBusiness:
-    def __init__(self, config, mode):
+    def __init__(self, config, mode, log_settings=None):
+        self.log_settings = log_settings or {}
         self.device = config['device_id']
         self.key = bytes.fromhex(config['key'])
         self.url = config['url'].rstrip('/')
@@ -189,14 +192,14 @@ class PrimeBusiness:
             return self._upload(batches)
 
     def _upload(self, batches):
-        if not self.connected.wait(5):
+        if not self.connected.wait(self.log_settings.get('prime_ready_timeout_s', LOG_DEFAULTS['prime_ready_timeout_s'])):
             raise ConnectionError('Prime data offline')
         request = str(uuid4())
         future = Future()
         self.pending[request] = future
         try:
             self.data.send(dict(action='pcb.log.batch', request_id=request, batches=batches))
-            reply = future.result(timeout=90)
+            reply = future.result(timeout=self.log_settings.get('prime_ack_timeout_s', LOG_DEFAULTS['prime_ack_timeout_s']))
             if reply['action'] != 'pcb.log.ack' or reply['status'] != 200:
                 raise ConnectionError('Prime log status ' + str(reply['status']))
             return reply['acks']

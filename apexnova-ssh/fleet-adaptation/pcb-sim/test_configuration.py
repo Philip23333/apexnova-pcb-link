@@ -105,3 +105,57 @@ class SharedConfigurationTest(TestCase):
                                 input=json.dumps(source).encode() + b'\n' + request,
                                 capture_output=True, check=True).stdout
         self.assertEqual(output, b'JPG\n' + jpeg)
+
+    def test_logging_overrides_and_revision_cover_both_files(self):
+        log = self.root / 'logging.json'
+        doc = json.loads(self.path.read_text())
+        doc['logging'] = {'batch_size': 12, 'window_ms': 700}
+        self.path.write_text(json.dumps(doc))
+        log.write_text('{"batch_size": 17, "_说明_batch_size": "单批上限"}', encoding='utf-8')
+        _, effective, view = config_view(self.path, 'current')
+        self.assertEqual(effective['logging']['batch_size'], 17)
+        self.assertEqual(effective['logging']['window_ms'], 700)
+        log.write_text('{"batch_size": 18}')
+        with self.assertRaises(RuntimeError):
+            save_config(self.path, 'current', view['revision'], {'max_waypoints': 40})
+        revision = config_view(self.path, 'current')[2]['revision']
+        save_config(self.path, 'current', revision, {'logging.batch_size': 23, 'max_waypoints': 40})
+        self.assertEqual(json.loads(log.read_text()), {'batch_size': 23})
+        self.assertEqual(json.loads(self.path.read_text())['logging'], doc['logging'])
+        args = SimpleNamespace(config=self.path, device=None, data=None, token_file=None,
+                               host=None, port=None, runtime=None, sitl_port=None)
+        settings = load_service(args)
+        self.assertEqual((settings.max_waypoints, settings.logging['batch_size']), (40, 23))
+
+    def test_bad_logging_limit_prevents_both_writes(self):
+        original = self.path.read_bytes()
+        revision = config_view(self.path, 'current')[2]['revision']
+        with self.assertRaisesRegex(ValueError, 'group_max_batches'):
+            save_config(self.path, 'current', revision, {'logging.group_max_batches': 33, 'max_waypoints': 40})
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse((self.root / 'logging.json').exists())
+
+    def test_all_default_fields_have_chinese_notes_and_numeric_bounds(self):
+        from pcb.config_model import FIELDS, exclusive_bounds
+        notes = {}
+
+        def collect(obj, prefix):
+            for key, value in obj.items():
+                if key.startswith('_说明_'):
+                    continue
+                if isinstance(value, dict) and value:
+                    collect(value, prefix + key + '.')
+                else:
+                    notes[prefix + key] = obj['_说明_' + key]
+                    self.assertRegex(notes[prefix + key], '[一-龥]')
+
+        package = Path(__file__).parent / 'pcb'
+        collect(json.loads((package / 'defaults.json').read_text(encoding='utf-8')), '')
+        collect(json.loads((package / 'logging.json').read_text(encoding='utf-8')), 'logging.')
+        for key, _, unit, low, high, integer, _ in FIELDS:
+            name = key.rsplit('.', 1)[0] if key.endswith(('.0', '.1')) else key
+            lower, upper = exclusive_bounds(key, integer)
+            left = '(' if lower else '['
+            right = ')' if high is None or upper else ']'
+            bounds = f'{left}{low}, {high if high is not None else "+∞"}{right} {unit}'.rstrip()
+            self.assertIn(bounds, notes[name], key)

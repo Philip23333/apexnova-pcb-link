@@ -10,6 +10,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request
 
+from .config_model import LOG_DEFAULTS
+
 LOG = logging.getLogger(__name__)
 
 
@@ -75,13 +77,15 @@ class BatchUploader:
             paths = [first]
             batches = [json.loads(first.read_bytes())]
             size = outbox.batches[first]
-            candidates = heapq.nsmallest(64, outbox.batches)
+            limit = self.config.get('group_max_batches', LOG_DEFAULTS['group_max_batches'])
+            budget = self.config.get('group_max_bytes', LOG_DEFAULTS['group_max_bytes'])
+            candidates = heapq.nsmallest(limit * 2, outbox.batches)
             if outbox.status_batches:
-                candidates = heapq.nsmallest(32, outbox.status_batches) + candidates
+                candidates = heapq.nsmallest(limit, outbox.status_batches) + candidates
             for path in candidates:
                 if path in paths or path not in outbox.batches:
                     continue
-                if size + outbox.batches[path] > 192 * 1024 or len(paths) >= 32:
+                if size + outbox.batches[path] > budget or len(paths) >= limit:
                     break
                 batch = json.loads(path.read_bytes())
                 if batch['session_id'] != batches[0]['session_id']:
@@ -153,16 +157,16 @@ class BatchUploader:
                 outbox.in_flight = None
 
     def upload_loop(self):
-        backoff = self.config.get('upload_retry_min_s', 1)
+        backoff = self.config.get('upload_retry_min_s', LOG_DEFAULTS['upload_retry_min_s'])
         while not self.outbox.stopping:
             try:
                 self.wake.clear()
                 if not self.upload_once():
-                    self.wake.wait(self.config.get('upload_retry_min_s', 1))
-                backoff = self.config.get('upload_retry_min_s', 1)
+                    self.wake.wait(self.config.get('upload_retry_min_s', LOG_DEFAULTS['upload_retry_min_s']))
+                backoff = self.config.get('upload_retry_min_s', LOG_DEFAULTS['upload_retry_min_s'])
             except (OSError, ValueError, RuntimeError) as error:
                 LOG.warning('PCB 日志待补传：%s', error)
                 # New records must not bypass retry backoff during a link failure.
                 with self.outbox.condition:
                     self.outbox.condition.wait_for(lambda: self.outbox.stopping, timeout=backoff)
-                backoff = min(backoff * 2, self.config.get('upload_retry_max_s', 60))
+                backoff = min(backoff * 2, self.config.get('upload_retry_max_s', LOG_DEFAULTS['upload_retry_max_s']))

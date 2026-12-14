@@ -244,7 +244,7 @@ class Mission:
         return nearest if abs(nearest['received_at'] - exposure) <= self.timings['exposure_position_max_age_s'] else None
 
     def pose(self, target, context):
-        attitude = self.flight.attitude()
+        attitude = self.flight.attitude() if self.flight is not None else None
         if self.camera.requires_attitude and not attitude:
             return None
         angles = {axis: target[axis] for axis in ('yaw_deg', 'pitch_deg')}
@@ -264,7 +264,7 @@ class Mission:
     def capture(self, context, pose):
         capture_id = str(uuid5(UUID(self.pack['run_id']), json.dumps(context, sort_keys=True)))
         event_type = self.camera.shutter_event
-        self.event(event_type, capture_id=capture_id, **context, position=self.sample())
+        self.event(event_type, capture_id=capture_id, **context, position=self.sample() if self.flight is not None else None)
         return self.camera.executor.submit(self.camera.request, op='capture', capture_id=capture_id,
                                            pose=pose, context=context)
 
@@ -279,7 +279,7 @@ class Mission:
         for photo, context in self.confirmed:
             try:
                 future = self.camera.executor.submit(self.camera.fetch, photo)
-                while not future.done():
+                while self.flight is not None and not future.done():
                     self.flight.poll(.05)
                 self.event('PHOTO', **context, **future.result())
             except Exception as error:

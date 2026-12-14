@@ -22,18 +22,10 @@
   "logging": {
     "device_id": "SIM00000000000000001",
     "spool": "/home/neardi/c12-platform/state/pcb-logs",
-    "window_ms": 1000,
-    "queue_limit": 4096,
-    "max_spool_bytes": 67108864,
-    "batch_size": 100,
-    "clock_status": "UNKNOWN",
-    "upload_url": "",
-    "auth_device_id": "",
     "device_token_file": "/etc/c12-platform/pcb-log-token",
-    "upload_timeout_s": 5,
-    "observer_max_bytes": 8388608,
-    "upload_retry_min_s": 1,
-    "upload_retry_max_s": 60
+    "_说明_device_id": "代理日志设备编号，非空字符串，须与调度器注册号一致",
+    "_说明_spool": "代理独占缓存目录，填写可写绝对路径",
+    "_说明_device_token_file": "HTTP 设备令牌文件，填写绝对路径"
   },
   "attitude_retry_s": 1
 }

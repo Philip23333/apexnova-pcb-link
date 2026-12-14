@@ -33,13 +33,22 @@ FIELD_DEFINITIONS = [
     ('gimbal.c12.capture_wait_s', 'C12 原图回传等待', 's', 0, 300, False),
     ('gimbal.c12.pose_wait_s', 'C12 姿态等待', 's', 0, 120, False),
     ('gimbal.c12.max_image_bytes', 'C12 单张原图上限', 'B', 1, 16777216, True),
+    ('logging.idle_window_ms', '空闲遥测采样窗口', 'ms', 100, 10000, True),
+    ('logging.flush_ms', '普通遥测和诊断聚合等待上限', 'ms', 100, 10000, True),
+    ('logging.writer_interval_ms', '日志写线程轮询间隔', 'ms', 10, 1000, True),
+    ('logging.group_max_batches', 'Prime 单组最多批次', '批', 1, 32, True),
+    ('logging.group_max_bytes', 'Prime 合组字节预算，首批可单独发送', 'B', 1, 196608, True),
+    ('logging.prime_ready_timeout_s', '等待 Prime 数据通道就绪', 's', 1, 60, True),
+    ('logging.prime_ack_timeout_s', '等待 Prime 日志确认', 's', 1, 300, True),
+    ('logging.bridge_read_timeout_s', '调度器读取代理日志请求超时', 's', 1, 60, True),
+    ('logging.bridge_ack_timeout_s', '代理等待调度器回执超时，需预留排队时间', 's', 1, 900, True),
     ('logging.window_ms', '遥测采样窗口', 'ms', 100, 10000, True),
     ('logging.status_interval_s', '日志缓存状态上报间隔', 's', 1, 3600, False),
     ('logging.sitl_telemetry_port', '旁路 SITL 采集端口', '', 1, 65535, True),
     ('logging.queue_limit', '内存日志队列上限', '条', 16, 65536, True),
     ('logging.max_spool_bytes', '待上传日志空间上限', 'B', 65536, 1073741824, True),
     ('logging.batch_size', '单批日志上限', '条', 1, 100, True),
-    ('logging.upload_timeout_s', '日志上传超时', 's', 1, 60, True),
+    ('logging.upload_timeout_s', 'HTTP 日志上传超时', 's', 1, 60, True),
     ('flight.source_system', 'MAVLink 源系统 ID', '', 1, 255, True),
     ('flight.source_component', 'MAVLink 源组件 ID', '', 1, 255, True),
     ('gimbal.c12.download_attempts', '原图下载尝试次数', '次', 1, 10, True),
@@ -61,7 +70,7 @@ FIELD_DEFINITIONS = [
     ('flight.timing.mode_wait_s', '飞控模式切换等待', 's', 0.001, 3600, False),
     ('flight.timing.arm_wait_s', '飞控解锁等待', 's', 0.001, 3600, False),
     ('flight.timing.takeoff_min_wait_s', '起飞最小等待', 's', 0.001, 3600, False),
-    ('flight.timing.takeoff_seconds_per_m', '起飞每米等待', 's', 0.001, 3600, False),
+    ('flight.timing.takeoff_seconds_per_m', '起飞每米等待', 's/m', 0.001, 3600, False),
     ('flight.timing.finish_mode_wait_s', '收尾模式切换等待', 's', 0.001, 3600, False),
     ('flight.timing.land_wait_s', '落地等待', 's', 0.001, 3600, False),
     ('mission.pose_request_wait_s', '姿态请求等待', 's', 0.001, 3600, False),
@@ -107,7 +116,41 @@ def merge(defaults, overrides):
 def defaults():
     if '_BUNDLED_DEFAULTS' in globals():
         return json.loads(_BUNDLED_DEFAULTS)
-    return json.loads(DEFAULTS_FILE.read_text(encoding='utf-8-sig'))
+    doc = read_options(DEFAULTS_FILE)
+    doc['logging'] = read_options(DEFAULTS_FILE.parent.joinpath('logging.json'))
+    return doc
+
+
+def strip_notes(obj):
+    return {k: v for k, v in obj.items() if k != '_说明' and not k.startswith('_说明_')}
+
+
+def read_options(path):
+    doc = json.loads(path.read_text(encoding='utf-8-sig'), object_hook=strip_notes)
+    if not isinstance(doc, dict):
+        raise ValueError(f'{path} 须为 JSON 对象')
+    return doc
+
+
+def logging_overrides(doc, options):
+    if not isinstance(options, dict):
+        raise ValueError('logging.json 须为 JSON 对象')
+    options = strip_notes(options)
+    unknown = options.keys() - LOG_DEFAULTS.keys()
+    if unknown:
+        raise ValueError(f'logging.json 未知配置项 {sorted(unknown)}')
+    legacy = doc.get('logging', {})
+    if not isinstance(legacy, dict):
+        raise ValueError('logging 须为 JSON 对象')
+    return {**doc, 'logging': {**legacy, **options}}
+
+
+def load_profile(path, *, agent=False):
+    doc = read_options(path)
+    if agent and not doc.get('logging'):
+        return doc
+    log_path = path.with_name('logging.json')
+    return logging_overrides(doc, read_options(log_path)) if log_path.is_file() else doc
 
 
 def effective_config(overrides, version='current'):
@@ -144,17 +187,22 @@ def field_active(key, doc, version):
     return True
 
 
+def exclusive_bounds(key, integer):
+    lower = (key.startswith('arrival.') and not integer
+             or key.endswith(('_wait_s', 'request_timeout_s')))
+    return lower, key.endswith('north_offset_deg')
+
+
 def validate_number(key, value, low, high, integer, default):
     if value is None and default is None:
         return
     types = (int,) if integer else (int, float)
     if type(value) not in types or not math.isfinite(value):
         raise ValueError(f'{key} 须填写有限数值')
-    exclusive_low = (key.startswith('arrival.') and not integer
-                     or key.endswith(('_wait_s', 'request_timeout_s')))
+    exclusive_low, exclusive_high = exclusive_bounds(key, integer)
     if value < low or value == low and exclusive_low:
         raise ValueError(f'{key} 低于允许范围')
-    if high is not None and (value > high or value == high and key.endswith('north_offset_deg')):
+    if high is not None and (value > high or value == high and exclusive_high):
         raise ValueError(f'{key} 超出允许范围')
 
 
@@ -180,8 +228,10 @@ def validate_arrival(options):
 
 
 def validate_logging(logging):
-    for field, default in [('idle_window_ms', 5000), ('flush_ms', 2000)]:
-        validate_number('logging.' + field, logging.get(field, default), 100, 10000, True, default)
+    for name in ('spool', 'device_token_file', 'log_socket', 'upload_url', 'auth_device_id'):
+        value = logging.get(name, '')
+        if not isinstance(value, str) or (name in ('spool', 'device_token_file') and not value.strip()):
+            raise ValueError(f'logging.{name} 字符串无效')
     windows = logging.get('message_windows_ms', {})
     if not isinstance(windows, dict):
         raise ValueError('logging.message_windows_ms 须为消息类型与窗口长度的对象')
@@ -192,6 +242,8 @@ def validate_logging(logging):
     for key, _, _, low, high, integer, default in FIELDS:
         if key.startswith('logging.'):
             validate_number(key, at({'logging': logging}, key), low, high, integer, default)
+    if logging.get('log_socket') and not logging['log_socket'].startswith('/'):
+        raise ValueError('logging.log_socket 须为 Unix 绝对路径')
     if logging['upload_retry_max_s'] < logging['upload_retry_min_s']:
         raise ValueError('日志最大重试等待须不小于初始等待')
     if logging['clock_status'] not in ('UNKNOWN', 'SYNCED', 'UNSYNCED'):
@@ -239,6 +291,10 @@ def validate_config(doc, version='current'):
     if doc['gimbal']['mode'] == 'simulation' and (not isinstance(doc['gimbal'].get('python'), str)
                                                  or not doc['gimbal']['python']):
         raise ValueError('gimbal.python 须填写仿真解释器')
+    for key in ('gimbal_prefix', 'camera_topic'):
+        value = doc['gimbal'].get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f'gimbal.{key} 须为非空字符串或 null')
     logging = doc['logging']
     if version == 'current':
         validate_logging(logging)
@@ -250,4 +306,5 @@ def validate_config(doc, version='current'):
 
 
 _PACKAGE_DEFAULTS = defaults()
+LOG_DEFAULTS = _PACKAGE_DEFAULTS['logging']
 FIELDS = [(*definition, at(_PACKAGE_DEFAULTS, definition[0])) for definition in FIELD_DEFINITIONS]

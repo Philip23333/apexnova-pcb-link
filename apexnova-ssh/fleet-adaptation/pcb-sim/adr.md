@@ -30,7 +30,7 @@
 | NJ535S、J14、VKFly 解码、遥测与固定指令 | [J14 模块](#8-nj535sj14-与-vkfly-遥测) | `pcb/j14.py`、`pcb/j14_commands.py`、`pcb_board/j14_frames.py` |
 | 原始报文、发包回包、窗口、积压和补传 | [日志采集](#9-日志采集窗口与动作证据)、[积压与上传](#10-缓存积压配额上传与-ack) | `pcb/pcb_log.py`、`pcb/log_sampling.py`、`pcb/log_upload.py` |
 | 本地观测页、照片、参数编辑、真实飞控页 | [观测台](#12-本机观测台) | `tools/dashboard.py`、`tools/observer_data.py`、`tools/ssh_tunnel.py` |
-| 配置、目录、systemd、端口和部署 | [配置](#13-配置默认值与调参)、[部署](#14-部署目录服务与网络) | `pcb/defaults.json`、`install.sh`、`c12-board-agent.service.conf` |
+| 配置、目录、systemd、端口和部署 | [配置](#13-配置默认值与调参)、[部署](#14-部署目录服务与网络) | `pcb/defaults.json`、`pcb/logging.json`、`install.sh`、`c12-board-agent.service.conf` |
 | 决策依据、故障排查、验证和待补齐能力 | [ADR](#15-adr-决策记录)、[排障](#16-故障排查)、[能力边界](#17-当前能力边界与扩展落点)、[验证](#18-验证入口与维护方式)、[来源](#19-来源与延伸资料索引) | 各模块测试和文末来源 |
 
 文中 `pcb/`、`pcb_board/`、`tools/` 均相对于本文所在目录。跨仓库文件按第 19 节的工作区路径定位。
@@ -91,7 +91,7 @@ J14 遥测来源与任务飞控来源独立。混合模式运行时，任务使�
 | `pcb/log_sampling.py` | `WindowSampler` 固定窗口及分组采样 | 明确标注为可聚合的记录 |
 | `pcb/log_upload.py` | 保持 HTTP 连接、原批次重试、ACK 与拒收处理 | 天枢设备归档接口 |
 | `pcb/observer_sink.py` | 将已分配序号的任务相关原帧写成滚动 NDJSON | 文件系统 |
-| `pcb/config_model.py`、`configuration.py` | 默认合并、数值与交叉校验、路径解析 | `pcb/defaults.json` |
+| `pcb/config_model.py`、`configuration.py` | 默认合并、数值与交叉校验、路径解析 | `pcb/defaults.json`、`pcb/logging.json` |
 | `tools/dashboard.py`、`observer_data.py` | 观测页服务、SSH 数据处理、运行历史、照片、参数与板端状态 | SSH、远端标准库 |
 | `tools/ssh_tunnel.py` | `TelemetryTunnel` 常驻遥测转发、连接验证与重连 | OpenSSH |
 | `tools/observer.py` | 9492 端口的简易运行历史和成片读取页 | 本地运行目录 |
@@ -627,7 +627,7 @@ flowchart LR
 | `GET /api/trace` | 近期任务报文滚动记录，游标分页 |
 | `GET /api/service`、`/api/status` | 筛选后的服务日志、板端模块状态与缓存状态 |
 | `GET /api/telemetry` | 经常驻隧道读取真实 J14 遥测 |
-| `POST /api/config` | revision 与数值 changes，原子保存 |
+| `POST /api/config` | revision 与数值 changes，逐文件原子替换 |
 | `POST /api/flight-command` | 固定 J14 查询或已确认电机自检，见第 8.3 节 |
 
 远端请求最多 4 个并发槽。普通读取超时一般为 12 s、最多尝试 2 次，配置保存只执行一次。照片读取允许 90 s，通过 `JPG\n` 标记加二进制 stdout 返回，本机直接响应 `image/jpeg`，使用私有缓存。画廊按 12 张分批懒加载，加载失败显示重试入口。
@@ -642,7 +642,7 @@ SSH 子进程标准输入与父进程生命周期绑定。连接失败时清除 
 
 Host 只接受本机 127.0.0.1 或 localhost 及指定端口。页面使用 CSP 与 nosniff。POST 要求 Origin 与页面一致，并验证 `X-PCB-Dashboard` 随机 CSRF token，正文最多 16 KiB。
 
-参数仅允许界面开放的数值字段。revision 使用原配置字节的 SHA-256，远端以 Linux flock 防并发保存，使用共用模型验证范围与交叉关系，再 fsync、原子替换并保留文件权限。参数在调度器下次启动时读取，保存操作只改配置文件。
+参数仅允许界面开放的数值字段。current 的 revision 覆盖主文件及同目录日志文件的原始字节，混合修改先校验再准备两个临时文件，替换失败时回滚已写的文件，远端以 Linux flock 防并发保存，使用共用模型验证范围与交叉关系，再 fsync、原子替换并保留文件权限。参数在调度器下次启动时读取，保存操作只改配置文件。
 
 ### 12.4 页面数据覆盖
 
@@ -656,7 +656,9 @@ trace 读取调度器缓存下两份滚动 NDJSON，每页最多 300 条，游�
 
 ### 13.1 加载顺序和路径
 
-`pcb/defaults.json` 提供完整默认值，现场 `config.json` 递归覆盖，当前仓库的现场文件可只含 `{}`。显式命令行覆盖设备、端口等参数后执行共用校验。未知现场字段保留，界面仅开放白名单字段。
+[飞行与调度默认配置](pcb/defaults.json) 和 [日志默认配置](pcb/logging.json) 同级存放。每项的 `_说明_字段名` 标注中文用途、单位和允许值。`[` 与 `]` 包含端点，`(` 与 `)` 排除端点。程序读取时剥离说明字段。数值约束和跨字段检查由调度器、观测台共用。
+
+现场 `config.json` 递归覆盖默认值。兼容旧 `logging` 小节，随后读取同目录 `logging.json` 的顶层字段，按字段覆盖旧值，消息窗口映射整体替换。日志文件可省略或使用空对象。命令行覆盖设备、端口等参数后执行校验。观测页将日志修改写入现场 `logging.json`，其他字段写入主文件。升级时同步更新调度器、代理的两个包内 JSON 和观测台，保留现场覆盖文件。重启对应进程应用修改。
 
 `service.data`、`service.token_file`、`flight.runtime_file`、`flight.j14.socket`、`logging.spool`、`logging.device_token_file`、`gimbal.c12.socket` 的相对路径以配置文件目录为基准。命令行显式路径以启动工作目录为基准。仿真配置从 runtime 选取车辆，SITL 任务端口须等于车辆 runtime 的 sitl_port 加 1，设备使用 SIM 编号，仿真 topic 与前缀须匹配车辆。
 
@@ -673,7 +675,9 @@ trace 读取调度器缓存下两份滚动 NDJSON，每页最多 300 条，游�
 | `gimbal.c12` 时限 | request 12 s，confirmation 15 s，capture 180 s，pose 16 s | 代理每轴时限、TF 确认与下载预算 |
 | `gimbal.c12` 媒体 | 最大 16 MiB，download_attempts 2，曝光往返阈值 0.6 s | 下载重取和曝光时间质量 |
 | `logging` 容量 | queue 4096，spool 1 GiB，batch 100，observer 8 MiB | 两个生产者分别配置 |
-| `logging` 上传 | upload_url 空，超时 5 s，退避 1～60 s，status 30 s | 设备档案 UUID、设备凭据、隧道 D |
+| `logging` 上传 | HTTP 超时 5 s，重试退避 1～60 s，状态间隔 30 s | HTTP 兼容上传使用设备档案 UUID 与令牌文件 |
+| `logging` Prime | 单组最多 32 批、196608 B，通道等待 5 s，回执等待 90 s | 字节预算限制追加的批次，首批允许独立发送 |
+| `logging` 板内转发 | 请求读取 5 s，代理回执等待 200 s | `log_socket` 优先，调度器兼容 `prime.json` 的同名字段。代理等待时间需考虑两个生产者排队 |
 | `logging` 采样 | idle_window_ms 5000，window_ms 1000，flush_ms 2000 | 事件逐条、普通遥测分组窗口 |
 | `mission` | pose_request 2 s，segment_pose 12 s，曝光位置误差 0.3 s，首次位置 3 s | 相机响应与位置采样 |
 | `mission` 指点 | review_min 5 s，target_min 20 s，ACK复核 1 s | 航段距离与到点总预算 |
@@ -683,9 +687,9 @@ trace 读取调度器缓存下两份滚动 NDJSON，每页最多 300 条，游�
 
 ### 13.2 代理独立配置
 
-板端代理配置为 `/etc/c12-platform/pcb-task.json`，通过 `PCB_C12_AGENT_CONFIG` 读取。独立配置包括 Socket、receipt 目录、俯仰模板、行程、停稳窗口、单轴时限、FTP 时限和 logging。其 logging 的 `device_id` 必须显式填写，路径使用绝对路径。调度器 logging 的设备编号由 `service.device_id` 推导。
+板端代理配置为 `/etc/c12-platform/pcb-task.json`，通过 `PCB_C12_AGENT_CONFIG` 读取。独立配置包括 Socket、receipt 目录、俯仰模板、行程、停稳窗口、单轴时限、FTP 时限和 logging。其 logging 的 `device_id` 必须显式填写，路径使用绝对路径。启用日志后代理读取 `/etc/c12-platform/logging.json` 的覆盖项。两个生产者各自使用独占缓存目录。调度器 logging 的设备编号由 `service.device_id` 推导。
 
-源码依据见 [默认值](pcb/defaults.json)、[配置模型](pcb/config_model.py)、[配置加载](pcb/configuration.py)、[代理示例](c12-agent.example.json)。
+源码依据见 [飞行默认值](pcb/defaults.json)、[日志默认值](pcb/logging.json)、[配置模型](pcb/config_model.py)、[配置加载](pcb/configuration.py)、[代理示例](c12-agent.example.json)。
 
 ## 14. 部署、目录、服务与网络
 
@@ -922,7 +926,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_pcb_log
 | --- | --- |
 | 任务 JSON 完整字段 | [PCB 仓库 README](../../../README.md) |
 | 安装、兼容入口与配置说明 | [源码目录 README](README.md) |
-| 实际默认参数 | [pcb/defaults.json](pcb/defaults.json) |
+| 实际默认参数 | [pcb/defaults.json](pcb/defaults.json)、[pcb/logging.json](pcb/logging.json) |
 | 字段范围与交叉关系 | [pcb/config_model.py](pcb/config_model.py) |
 | C12 生产驱动扩展清单 | [production-patches/manifest.json](production-patches/manifest.json) |
 | J14 生产补丁和方言来源 | [production-patches/j14-manifest.json](production-patches/j14-manifest.json) |

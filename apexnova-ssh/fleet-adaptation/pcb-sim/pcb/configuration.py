@@ -3,11 +3,11 @@ import json
 from types import SimpleNamespace
 
 from .arrival import ArrivalConfig
-from .config_model import effective_config, validate_config, validate_runtime
+from .config_model import effective_config, load_profile, validate_config, validate_runtime
 
 
 def load_service(args):
-    config = effective_config(json.loads(args.config.read_text(encoding='utf-8-sig')))
+    config = effective_config(load_profile(args.config))
     for key, value in (('device_id', args.device), ('host', args.host), ('port', args.port)):
         if value is not None:
             config['service'][key] = value

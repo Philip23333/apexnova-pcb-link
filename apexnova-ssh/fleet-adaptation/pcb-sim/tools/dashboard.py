@@ -24,7 +24,8 @@ PHOTO_CACHE = 'private, max-age=3600'
 
 def remote_source():
     model = REMOTE_SOURCE.parent.parent / 'pcb' / 'config_model.py'
-    defaults = model.with_name('defaults.json').read_text(encoding='utf-8-sig')
+    from pcb.config_model import defaults
+    bundled = json.dumps(defaults(), ensure_ascii=False)
     model_source = model.read_text(encoding='utf-8-sig').replace(
         "DEFAULTS_FILE = files(__package__).joinpath('defaults.json')", "DEFAULTS_FILE = None")
     observer_source = REMOTE_SOURCE.read_text(encoding='utf-8-sig').replace(
@@ -32,7 +33,7 @@ def remote_source():
     bootstrap = ("import sys,types\n"
                  "model=types.ModuleType('config_model')\n"
                  "model.__file__='config_model.py'\n"
-                 f"model._BUNDLED_DEFAULTS={defaults!r}\n"
+                 f"model._BUNDLED_DEFAULTS={bundled!r}\n"
                  "sys.modules['config_model']=model\n"
                  f"exec({model_source!r},model.__dict__)\n"
                  f"exec({observer_source!r},{{'__name__':'__main__'}})\n")

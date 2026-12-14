@@ -15,6 +15,8 @@ from .log_sampling import WindowSampler
 from .log_upload import BatchUploader
 from .observer_sink import ObserverSink
 
+from .config_model import LOG_DEFAULTS
+
 LOG = logging.getLogger(__name__)
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec='milliseconds')
@@ -43,7 +45,7 @@ class PcbLog:
             self.index_batch(path)
         self.rejected_bytes = sum(path.stat().st_size for path in self.directory.glob('*.rejected'))
         self.last_status = self.started
-        self.sinks = [ObserverSink(self.directory, config.get('observer_max_bytes', 8 * 1024 * 1024))] if sinks is None else list(sinks)
+        self.sinks = [ObserverSink(self.directory, config.get('observer_max_bytes', LOG_DEFAULTS['observer_max_bytes']))] if sinks is None else list(sinks)
         self.dropped = 0
         self.drop_details = {}
         self.stopping = False
@@ -51,7 +53,8 @@ class PcbLog:
         if config.get('log_socket') and not upload:
             from functools import partial
             from .log_bridge import exchange
-            upload = partial(exchange, config['log_socket'])
+            upload = partial(exchange, config['log_socket'],
+                             timeout=config.get('bridge_ack_timeout_s', LOG_DEFAULTS['bridge_ack_timeout_s']))
         self.uploader = BatchUploader(self, upload)
         if not upload and config['upload_url']:
             self.uploader.credential = Path(config['device_token_file']).read_text(encoding='utf-8').strip()
@@ -124,9 +127,10 @@ class PcbLog:
         pending = []
         samples = []
         next_flush = 0
+        interval = self.config.get('writer_interval_ms', LOG_DEFAULTS['writer_interval_ms']) / 1000
         while True:
             with self.condition:
-                self.condition.wait_for(lambda: self.stopping, timeout=.2)
+                self.condition.wait_for(lambda: self.stopping, timeout=interval)
                 items, drops = (), {}
                 if not pending:
                     items, self.items = self.items, deque()
@@ -148,7 +152,7 @@ class PcbLog:
                 samples.clear()
             for details in drops.values():
                 ready.append(self.diagnostic(now, **details))
-            if not pending and not stopping and time.monotonic() - self.last_status >= self.config.get('status_interval_s', 30):
+            if not pending and not stopping and time.monotonic() - self.last_status >= self.config.get('status_interval_s', LOG_DEFAULTS['status_interval_s']):
                 ready.append(self.status_record(now))
                 self.last_status = time.monotonic()
             try:

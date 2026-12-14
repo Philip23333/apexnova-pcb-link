@@ -6,7 +6,12 @@
 
 ## 配置
 
-默认值随程序保存在 `pcb/defaults.json`，字段范围与交叉校验在 `pcb/config_model.py`。现场 `config.json` 可只写覆盖项，嵌套对象递归合并。已有完整配置可以继续读取。旧安装遗留的 `config.defaults.json` 可保留，新程序从包资源计算默认值。
+| 作用 | 带中文说明、范围的完整默认值 | 现场覆盖文件 |
+| --- | --- | --- |
+| 任务服务、飞行行为、到点、云台与调度 | [pcb/defaults.json](pcb/defaults.json) | [config.json](config.json) |
+| 日志采样、缓存、批量上传、重试与板内转发 | [pcb/logging.json](pcb/logging.json) | [logging.json](logging.json) |
+
+现场文件只填写需要调整的字段。`_说明_字段名` 是 JSON 内的中文注释，方括号包含端点，圆括号排除端点。数值限制来自 `pcb/config_model.py`，表示程序接受的范围。调度器启动时依次读取包内默认值、现场 `config.json` 和同目录 `logging.json`。旧版 `config.json` 内的 `logging` 仍可读取，独立文件按字段优先，`message_windows_ms` 整表覆盖。独立文件直接写字段，例如 `{"idle_window_ms": 5000, "flush_ms": 2000}`。观测台将日志参数写入独立文件，重启对应进程后生效。
 
 `service.data`、`service.token_file`、`flight.runtime_file`、`logging.spool`、`logging.device_token_file` 和 `gimbal.c12.socket` 的相对路径均以现场配置文件所在目录为基准。命令行显式路径按启动时工作目录解析。命令行设备、端口和监听地址覆盖配置后执行校验。
 
@@ -26,7 +31,7 @@ python3 observer.py --data /path/to/runs
 
 `install.sh` 安装三个包、默认值和静态资源，原 systemd 服务入口继续可用。`install-observer.sh` 从部署源码目录启动兼容入口。仿真相机子进程通过根目录 `payload.py` 进入包内实现。
 
-板端代理目录 `/opt/apexnova/pcb-c12/` 需安装 `pcb/`、`pcb_board/` 和根目录 `c12_board_agent.py`。`pcb/` 需要包含 `defaults.json`。代理 systemd 覆盖文件为 `c12-board-agent.service.conf`。生产包继续从 `/home/neardi/c12-platform/app` 导入，所用解释器需有原生产依赖。
+板端代理目录 `/opt/apexnova/pcb-c12/` 需安装 `pcb/`、`pcb_board/` 和根目录 `c12_board_agent.py`。`pcb/` 需要包含 `defaults.json` 和 `logging.json`。代理在 `pcb-task.json` 的 `logging` 中填写设备编号和独占缓存路径，并读取该目录下的 `logging.json` 覆盖项。代理 systemd 覆盖文件为 `c12-board-agent.service.conf`。生产包继续从 `/home/neardi/c12-platform/app` 导入，所用解释器需有原生产依赖。
 
 ## 生产驱动扩展
 

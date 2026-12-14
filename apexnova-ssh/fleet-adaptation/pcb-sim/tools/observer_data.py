@@ -15,7 +15,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from pcb.config_model import FIELDS, at, effective_config, field_active, supported, validate_config, validate_runtime
+from pcb.config_model import (FIELDS, at, effective_config, exclusive_bounds, field_active, load_profile,
+                              logging_overrides, supported, validate_config, validate_runtime)
 
 RUN_ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 BASE = Path('/home/neardi/pcb-sim')
@@ -53,18 +54,26 @@ def field_info(doc, version):
     for key, label, unit, low, high, integer, default in FIELDS:
         group = GROUPS.get(key.split('.')[0], '任务接入')
         active = field_active(key, doc, version)
+        min_exclusive, max_exclusive = exclusive_bounds(key, integer)
         rows.append(dict(key=key, label=label, unit=unit, group=group, min=low, max=high,
-                         integer=integer, min_exclusive=key.startswith('arrival.') and not integer
-                         or key.endswith(('_wait_s', 'request_timeout_s')),
-                         max_exclusive=key.endswith('north_offset_deg'), optional=default is None,
+                         integer=integer, min_exclusive=min_exclusive, max_exclusive=max_exclusive,
+                         optional=default is None,
                          value=at(doc, key, default) if supported(key, version) else None, enabled=active))
     return rows
 
 
-def config_view(path, version):
+def read_view(path, version):
     raw = path.read_bytes()
     doc = json.loads(raw.decode('utf-8-sig'))
-    effective = effective_config(doc, version)
+    digest = hashlib.sha256(raw)
+    options = {}
+    log_path = path.with_name('logging.json')
+    if version == 'current' and log_path.is_file():
+        log_raw = log_path.read_bytes()
+        digest.update(b'\0' + log_raw)
+        options = json.loads(log_raw.decode('utf-8-sig'))
+    merged = logging_overrides(doc, options) if version == 'current' and isinstance(doc, dict) else doc
+    effective = effective_config(merged, version)
     modes = dict(flight=at(effective, 'flight.mode', 'simulation'),
                  gimbal=at(effective, 'gimbal.mode', 'simulation'))
     connection = []
@@ -77,11 +86,18 @@ def config_view(path, version):
         if version == 'legacy' and key == 'service.host':
             default = '0.0.0.0'
         value = at(effective, key, default)
+        if key in ('gimbal.gimbal_prefix', 'gimbal.camera_topic') and not value:
+            value = default
         if key == 'logging.upload_url':
             value = '已配置' if value else '未配置'
         connection.append(dict(key=key, label=label, value=value))
-    return doc, effective, dict(revision=hashlib.sha256(raw).hexdigest(),
+    return doc, options, effective, dict(revision=digest.hexdigest(),
                                 modes=modes, fields=field_info(effective, version), connection=connection)
+
+
+def config_view(path, version):
+    doc, _, effective, view = read_view(path, version)
+    return doc, effective, view
 
 
 def set_value(doc, key, value, effective):
@@ -117,14 +133,17 @@ def save_config(path, version, revision, changes):
 
 
 def write_config(path, version, revision, changes):
-    doc, effective, view = config_view(path, version)
+    doc, options, effective, view = read_view(path, version)
     if revision != view['revision']:
         raise RuntimeError('配置已在别处更新，请重新读取后再编辑')
     allowed = {field['key']: field for field in view['fields'] if field['enabled']}
     if not isinstance(changes, dict) or not changes or not changes.keys() <= allowed.keys():
         raise ValueError('包含未启用或未知的配置项')
     for key, value in changes.items():
-        set_value(doc, key, value, effective)
+        if key.startswith('logging.'):
+            options[key.split('.', 1)[1]] = value
+        else:
+            set_value(doc, key, value, effective)
         if not key.endswith(('.0', '.1')):
             set_value(effective, key, value, effective)
 
@@ -142,20 +161,56 @@ def write_config(path, version, revision, changes):
                 raise ValueError('缺少机队运行时文件，无法校验任务 SITL 端口')
             validate_runtime(effective, read_json(runtime))
 
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
-                                     prefix=path.name + '.', suffix='.tmp', delete=False) as output:
+    updates = {}
+    if any(key.startswith('logging.') for key in changes):
+        updates[path.with_name('logging.json')] = options
+    if any(not key.startswith('logging.') for key in changes):
+        updates[path] = doc
+    save_files(updates)
+    return config_view(path, version)[2]
+
+
+def save_files(updates):
+    # Prepare both files before publishing either. Keep the original bytes for rollback.
+    originals = {}
+    prepared = {}
+    published = []
+    try:
+        for path, doc in updates.items():
+            originals[path] = path.read_bytes() if path.exists() else None
+            data = json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
+            prepared[path] = stage_file(path, data.encode('utf-8'))
+        for path, temporary in prepared.items():
+            temporary.replace(path)
+            published.append(path)
+    except OSError:
+        for path in published:
+            if originals[path] is None:
+                path.unlink()
+            else:
+                prepared[path] = stage_file(path, originals[path])
+                prepared[path].replace(path)
+        raise
+    finally:
+        for temporary in prepared.values():
+            temporary.unlink(missing_ok=True)
+
+
+def stage_file(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + '.', suffix='.tmp',
+                                     delete=False) as output:
         temporary = Path(output.name)
         try:
-            os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
-            json.dump(doc, output, ensure_ascii=False, indent=2, allow_nan=False)
-            output.write('\n')
+            if path.exists():
+                os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
+            output.write(data)
             output.flush()
             os.fsync(output.fileno())
+        except OSError:
             output.close()
-            temporary.replace(path)
-        finally:
             temporary.unlink(missing_ok=True)
-    return config_view(path, version)[2]
+            raise
+    return temporary
 
 
 def run_summary(record, run_id):
@@ -243,7 +298,7 @@ def active_state(unit):
 
 
 def flight_command(config_path, request):
-    settings = effective_config(read_json(config_path))
+    settings = effective_config(load_profile(config_path))
     token = (config_path.parent / settings['service']['token_file']).read_text(encoding='utf-8').strip()
     query = urllib.request.Request(
         f"http://127.0.0.1:{settings['service']['port']}/flight-command",
@@ -261,7 +316,7 @@ def flight_command(config_path, request):
 
 
 def real_flight_telemetry(config_path):
-    config = effective_config(read_json(config_path))
+    config = effective_config(load_profile(config_path))
     try:
         token = (config_path.parent / config['service']['token_file']).read_text(encoding='utf-8').strip()
         request = urllib.request.Request(
@@ -279,7 +334,7 @@ def real_flight_telemetry(config_path):
 
 
 def board_status(config_path):
-    config = effective_config(read_json(config_path))
+    config = effective_config(load_profile(config_path))
     device_id = at(config, 'service.device_id', '')
     service = systemd_properties(SCHEDULER_UNIT)
     agent = active_state(AGENT_UNIT)
@@ -369,7 +424,7 @@ def handle(action, profile, payload, local=None):
     if action == 'status':
         return board_status(config)
     if action == 'telemetry_connection':
-        settings = effective_config(read_json(config))
+        settings = effective_config(load_profile(config))
         token = (config.parent / settings['service']['token_file']).read_text(encoding='utf-8').strip()
         return dict(port=settings['service']['port'], token=token, flight_mode=settings['flight']['mode'])
     if action == 'flight-command':
@@ -386,7 +441,7 @@ def handle(action, profile, payload, local=None):
     directory = root / run_id
     if action == 'trace':
         if config and config.is_file():
-            spool = at(read_json(config), 'logging.spool', 'pcb-logs')
+            spool = effective_config(load_profile(config))['logging']['spool']
             spool = config.parent / spool
         else:
             spool = root.parent / 'pcb-logs'

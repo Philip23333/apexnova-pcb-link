@@ -5,12 +5,14 @@ import socket
 import threading
 from pathlib import Path
 
+from .config_model import LOG_DEFAULTS
+
 LOG = logging.getLogger(__name__)
 
 
-def exchange(path, batches):
+def exchange(path, batches, *, timeout=LOG_DEFAULTS['bridge_ack_timeout_s']):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(200)
+        client.settimeout(timeout)
         client.connect(str(path))
         client.sendall(json.dumps(batches, ensure_ascii=False, separators=(',', ':')).encode() + b'\n')
         with client.makefile('rb') as stream:
@@ -20,7 +22,7 @@ def exchange(path, batches):
         return receipts
 
 
-def start_bridge(path, device, upload):
+def start_bridge(path, device, upload, *, read_timeout=LOG_DEFAULTS['bridge_read_timeout_s']):
     path = Path(path)
     if path.is_socket():
         path.unlink()
@@ -38,7 +40,7 @@ def start_bridge(path, device, upload):
                     return
                 with connection:
                     try:
-                        connection.settimeout(5)
+                        connection.settimeout(read_timeout)
                         with connection.makefile('rb') as stream:
                             group = json.loads(stream.readline(1024 * 1024))
                         if not isinstance(group, list) or not 1 <= len(group) <= 32:
