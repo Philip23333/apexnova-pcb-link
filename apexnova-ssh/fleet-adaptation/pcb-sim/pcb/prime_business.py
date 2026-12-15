@@ -15,7 +15,11 @@ from uuid import UUID, uuid4
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from websocket import create_connection
 
-from .config_model import LOG_DEFAULTS, PHOTO_CHUNK_KIB
+from . import config_model, photo_retention
+
+# Older C12 images predate the shared transport defaults. Keep their wire settings.
+LOG_DEFAULTS = getattr(config_model, 'LOG_DEFAULTS', {'prime_ready_timeout_s': 5, 'prime_ack_timeout_s': 90})
+PHOTO_CHUNK_KIB = getattr(config_model, 'PHOTO_CHUNK_KIB', 256)
 
 LOG = logging.getLogger(__name__)
 
@@ -91,6 +95,8 @@ class PrimeBusiness:
             raise ValueError('Prime device mismatch')
         self.registry = registry
         registry.notify = self.notify
+        threading.Thread(target=photo_retention.maintain, args=(registry, self.device),
+                         daemon=True, name='photo-retention').start()
         for channel in ('control', 'data'):
             threading.Thread(target=self.connect, args=(channel,), daemon=True, name='prime-' + channel).start()
         threading.Thread(target=self.publish, daemon=True, name='prime-events').start()
@@ -150,9 +156,15 @@ class PrimeBusiness:
                     return dict(reply, status=404, error='运行不存在')
                 return dict(reply, snapshot=copy.deepcopy(run))
         except (Conflict, Unavailable, RuntimeError) as error:
-            return dict(reply, status=409, error=str(error))
+            reply.update(status=409, error=str(error))
         except (KeyError, TypeError, ValueError, AttributeError) as error:
-            return dict(reply, status=400, error=str(error))
+            reply.update(status=400, error=str(error))
+        run_id = body.get('run_id')
+        if action == 'pcb.run.submit' and isinstance(run_id, str):
+            with self.registry.lock:
+                if run_id not in self.registry.runs and self.registry.active is None:
+                    reply.update(run_id=run_id, not_started=True)
+        return reply
 
     def notify(self, run_id, event):
         try:
@@ -177,6 +189,12 @@ class PrimeBusiness:
             run_id = str(UUID(body['run_id']))
             capture = str(UUID(body['capture_id']))
             offset = body['offset']
+            if 'archive_sha256' in body:
+                try:
+                    photo_retention.confirm(self.registry, self.device, run_id, capture, offset, body['archive_sha256'])
+                except (KeyError, OSError, ValueError, TypeError, AttributeError):
+                    return dict(reply, status=409, error='归档回执与板端记录不符')
+                return dict(reply, status=200, retained=True, offset=offset, bytes='')
             with self.registry.lock:
                 run = self.registry.runs[run_id]
                 if run['pack']['device_id'] != self.device or not any(p['capture_id'] == capture for p in run['photos']):

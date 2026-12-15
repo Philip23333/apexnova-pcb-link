@@ -64,3 +64,9 @@ API 从偏移 0 开始，按实际收到的字节数推进。拒绝偏移不符�
 ### C12 拍摄角度兼容字段
 
 SINGLE 和 DISTANCE.pose 可附带 `body_yaw_deg`。C12 预检和执行优先使用该有符号轴角，约定安装零位对齐机头，左负右正，反馈同名。仿真及未提供该字段的旧包继续使用 `yaw_deg` 真北角。`pitch_deg` 下视为正，C12 取反。先校验设备行程再舍入，禁止截断。安装零位和方向需现场确认。
+
+## 2026-12-15 任务拒绝和原图归档回执
+
+只有提交被明确拒绝、该运行不存在且板端空闲时，`pcb.run.ack` 才同时返回相同 `run_id` 和 `not_started=true`。超时、查无记录和同 ID 冲突均不能单独作为未启动证据。`pcb.device.query` 只读返回 `active`，空闲时为 JSON null。
+
+平台确认存储成功后通过 `pcb.photo.request` 携带 `run_id`、`capture_id`、`offset=size_bytes` 和 `archive_sha256`。板端检查任务、照片清单和本地文件后，以 `pcb.photo.chunk` 返回 `retained=true`。重复回执保留第一次确认时间。旧平台没有回执时一直保留副本。板端不操作相机卡内文件。
