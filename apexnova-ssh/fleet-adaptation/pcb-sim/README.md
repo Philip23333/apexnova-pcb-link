@@ -1,6 +1,6 @@
 # PCB 调度程序
 
-完整模块说明、Mermaid 链路图、接口合同、日志策略、部署目录和设计决策见 [PCB 架构与设计决策参考](adr.md)。
+[系统架构与 ADR](../../../docs/01_系统架构与ADR.md) · [三端配置指南](../../../docs/02_三端配置指南.md) · [部署与运维](../../../docs/06_部署与运维.md)
 
 `pcb/` 包含调度、飞控、相机适配、共用协议和日志模块。`pcb_board/` 包含 C12 板端代理与原图 FTP 下载。`tools/` 包含观测台、远端数据处理器与静态页面。根目录的原有 Python 入口继续支持既有命令和 systemd 配置。
 
@@ -54,20 +54,14 @@ python3 production-patches/apply.py /path/to/c12-platform/app
 
 请求行上限为换行前 8192 字节，响应行上限含换行为 64 KiB。动作连接持有互斥槽，断开后取消姿态任务并等待成片确认完成，再释放槽。`read_photo` 使用独立连接，无需动作槽，JSON 回执后紧跟 `size_bytes` 字节原图。原图重取和重启补取使用已确认凭据。
 
-日志保留原始字节、收发方向、会话、序号、动作及运行关联。满队列优先淘汰可聚合项并记录 LOG_DROPPED。Prime 链路复用调度器的数据连接，天枢同步写入 RocketMQ 后确认，后台消费并批量入库。两个生产者各自缓存 1 GiB，按原批次重试，逐项确认后删除。部署和验收见 [日志链路更新](adr.md)。观测 sink 的输出失败记录到服务日志，归档流程继续处理。
+日志保留原始字节、收发方向、会话、序号、动作及运行关联。满队列优先淘汰可聚合项并记录 LOG_DROPPED。Prime 链路复用调度器的数据连接，天枢同步写入 RocketMQ 后确认，后台消费并批量入库。两个生产者各自缓存 1 GiB，按原批次重试，逐项确认后删除。部署和验收见 [日志设计](../../../docs/05_日志模块设计.md) 和 [验收记录](../../../docs/07_测试与验收.md)。观测 sink 的输出失败记录到服务日志，归档流程继续处理。
 
 周期遥测、心跳和 C12 GAC 按会话单调时间划分窗口，默认空闲 5 秒、任务 1 秒，每组保留最新有效原帧，附有效计数、窗口边界和 `aggregation_version=1`。按接口、方向、来源及 GPS 实例分组，`logging.message_windows_ms` 可按消息类型覆盖窗口。命令、回包、动作证据和状态变化逐条保存。`related_records` 在落盘时绑定设备、会话和序号，同一帧参与多个动作时复用证据。
 
-缓存达到配额的 80% 后，新增诊断只保留窗口计数。超过配额时回收低优先级遥测，先持久化缺失报告，再移除对应批次。报告包含原会话、序号和发生时间范围。动作证据、状态事件和缺失报告优先保留。上传复用 HTTP 连接，失败后按原批次原文退避重试。每 30 秒优先上报一次 `LOG_STATUS`，同时更新 `status.snapshot`，供本地观测台读取待补传批数、字节数和时间范围。
+缓存达到配额的 80% 后，新增诊断只保留窗口计数。超过配额时回收低优先级遥测，先持久化缺失报告，再移除对应批次。报告包含原会话、序号和发生时间范围。动作证据、状态事件和缺失报告优先保留。兼容 HTTP 上传复用连接，失败后按原批次原文退避重试。每 30 秒优先上报一次 `LOG_STATUS`，同时更新 `status.snapshot`，供本地观测台读取待补传批数、字节数和时间范围。
 
 J14 归档使用 `watch` 被动订阅。`production-patches/j14_service.py.patch` 将生产服务接到 `pcb_board/j14_frames.py`，部署时将该模块及 `j14_messages.json` 安装到 `/usr/local/lib/j14-gpio/`。补丁前后哈希和方言来源哈希见 `production-patches/j14-manifest.json`。字段表从项目的 minimal、standard、common 和 VKFly XML 生成，保留完整原帧及独立 CRC 状态，`53031` 采用文档实测的 CRC_EXTRA 39 校验并标记待解码。
 
 ## 最小回归
 
-```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_mission test_modes test_pcb_log test_contracts test_configuration test_ftp test_flight
-PCB_DRIVER_SOURCE=/path/to/patched/app PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_production_driver
-PCB_J14_SOURCE=/path/to/j14-gpio PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_j14_logging
-```
-
-生产驱动测试核对补丁后的 SHA-256，加载实际生产 HardwareDriver。网络会话和设备传输由测试替换，覆盖工厂注入、钩子顺序、一次快门和动作槽释放。实机飞控、云台动作与照片回传需在部署后验收。
+按修改模块选择 [定向用例](../../../docs/07_测试与验收.md)。配置检查使用 `python3 -B -m unittest test_configuration`。生产驱动测试 test_production_driver 需要 PCB_DRIVER_SOURCE 指向补丁后的 app 目录，test_j14_logging 需要 PCB_J14_SOURCE 指向 J14 服务源码。
