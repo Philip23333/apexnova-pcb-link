@@ -3,16 +3,25 @@ import time
 from .vkfly_state import VKFlyState
 
 
-def check_pack(pack, segments, telemetry, timing):
+def check_pack(pack, segments, telemetry, timing, *, singles=None, real_camera=False):
     flight = pack['flight']
-    if segments or any(p['height_ref'] != 'HOME_RELATIVE' for p in flight['points']):
-        raise ValueError('VKFly 首版仅支持相对高度和单点拍摄')
+    if any(p['height_ref'] != 'HOME_RELATIVE' for p in flight['points']):
+        raise ValueError('VKFly 仅支持相对高度')
+    for action in segments.values():
+        if not real_camera:
+            raise ValueError('VKFly 定距拍照需要真实 C12 云台')
+        pose = action['pose'] if 'pose' in action else (singles or {}).get(action['pose_from'], {})
+        if 'body_yaw_deg' not in pose:
+            raise ValueError('VKFly 定距拍照需要机头相对偏航角 body_yaw_deg')
     if 'HOLD' in (flight['finish'], flight.get('failure_finish')):
         raise ValueError('VKFly 收尾仅支持 LAND 或 RTL')
     VKFlyState(telemetry, timing).check_ground()
 
 
 class VKFlyFlight(VKFlyState):
+    # J14 point navigation does not implement SITL CONDITION_YAW.
+    segment_body_yaw = True
+
     def __init__(self, telemetry, timing):
         super().__init__(telemetry, timing)
         self.first_point = False

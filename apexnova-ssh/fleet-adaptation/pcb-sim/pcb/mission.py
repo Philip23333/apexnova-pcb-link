@@ -101,12 +101,17 @@ class Segment:
         self.path = deque(maxlen=40)
         self.pending = None
         self.enabled = True
+        self.body_frame = getattr(mission.flight, 'segment_body_yaw', False) is True
 
     def prepare(self):
         flight = self.mission.flight
         north, east = offset(self.start, self.end)
         heading = math.degrees(math.atan2(east, north)) % 360
-        flight.require(CONDITION_YAW_COMMAND, heading, 0, 0, 0)
+        if self.body_frame:
+            if not getattr(self.mission.camera, 'uses_body_yaw', False) or 'body_yaw_deg' not in self.pose:
+                raise RuntimeError('定距拍照缺少机头相对角或云台能力')
+        else:
+            flight.require(CONDITION_YAW_COMMAND, heading, 0, 0, 0)
 
         def ready():
             flight.guided()
@@ -114,9 +119,11 @@ class Segment:
             pose = self.mission.pose(self.pose, self.action)
             if not attitude or not pose or not pose['stable']:
                 return False
+            if self.body_frame:
+                return pose.get('feedback') is True
             return abs((math.degrees(attitude['yaw']) - heading + 180) % 360 - 180) <= 3
 
-        flight.wait(ready, self.pose_wait_s, '航段航向和云台稳定')
+        flight.wait(ready, self.pose_wait_s, '航段机头相对云台稳定' if self.body_frame else '航段航向和云台稳定')
 
     def track(self, position):
         if self.path:
@@ -138,8 +145,17 @@ class Segment:
         while self.index < reached:
             self.mission.event('MISSED', **self.photo_context(), reason='累计里程跨过多个未拍间隔')
             self.index += 1
-        pose = self.mission.pose(self.pose, self.action) if self.pending is None else None
+        if self.pending is not None:
+            return
+        if self.body_frame and self.index != reached:
+            return  # C12 holds the setpoint. Query fresh feedback at each trigger.
+        pose = self.mission.pose(self.pose, self.action)
         if self.index == reached and pose and pose['stable']:
+            if self.body_frame:
+                if pose.get('feedback') is not True:
+                    return
+                self.mission.flight.poll(0)
+                self.mission.flight.guided()
             context = self.photo_context()
             self.pending = (self.mission.capture(context, pose), context)
             self.index += 1

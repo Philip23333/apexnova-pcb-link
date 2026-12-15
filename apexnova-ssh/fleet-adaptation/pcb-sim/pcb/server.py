@@ -249,7 +249,8 @@ def build_registry(settings, journal=None):
             from .vkfly_flight import check_pack
             if not settings.flight['j14']['enabled'] or not pack:
                 raise Unavailable('真实飞行任务通道已锁定，缺少 J14 或任务包')
-            check_pack(pack, segments, telemetry, settings.flight['timing'])
+            check_pack(pack, segments, telemetry, settings.flight['timing'],
+                       singles=singles, real_camera=settings.gimbal['mode'] == 'real')
         if settings.gimbal['mode'] == 'real':
             config = settings.gimbal['c12']
             for target in singles.values():

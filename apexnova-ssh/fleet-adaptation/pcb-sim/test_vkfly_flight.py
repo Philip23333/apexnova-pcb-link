@@ -1,12 +1,13 @@
 """Offline NJ535S mission path. No hardware or network."""
 import time
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 from pcb.config_model import defaults
 from pcb.j14 import J14Telemetry
 from pcb.j14_commands import MISSION_IDS, command_frame
-from pcb.vkfly_flight import VKFlyFlight
+from pcb.vkfly_flight import VKFlyFlight, check_pack
+from pcb.mission import Segment
 
 
 class FakeLink:
@@ -48,6 +49,45 @@ class TestVKFly(TestCase):
         self.link = FakeLink()
         self.flight = VKFlyFlight(self.link, defaults()['flight']['timing'])
         self.point = dict(lat=22, lon=108, height_m=3)
+
+    def test_distance_preflight(self):
+        flight = dict(points=[dict(height_ref='HOME_RELATIVE')], finish='RTL')
+        pose = dict(body_yaw_deg=0, pitch_deg=90, yaw_deg=240)
+        def check(action, real=True):
+            check_pack(dict(flight=flight), {('P1', 'P2'): action}, self.link, self.flight.timing,
+                       singles={'P1': pose}, real_camera=real)
+        check(dict(pose=pose))
+        check(dict(pose_from='P1'))
+        with self.assertRaisesRegex(ValueError, 'body_yaw_deg'):
+            check(dict(pose=dict(yaw_deg=240, pitch_deg=90)))
+        with self.assertRaisesRegex(ValueError, 'C12'):
+            check(dict(pose=pose), False)
+        flight['points'][0]['height_ref'] = 'MSL'
+        with self.assertRaisesRegex(ValueError, '相对高度'):
+            check(dict(pose=pose))
+        self.assertEqual(self.link.sent, [])
+
+    def test_distance_shutter_checks_feedback_and_control(self):
+        self.link.mode, self.link.armed = 18, True
+        mission = Mock(flight=self.flight, camera=SimpleNamespace(uses_body_yaw=True))
+        mission.pose.return_value = dict(stable=True, feedback=True)
+        segment = Segment(mission, dict(id='P1', lat=22, lon=108),
+                          dict(id='P2', lat=22, lon=108.001), 10, dict(body_yaw_deg=0, pitch_deg=90))
+        segment.prepare()
+        segment.track(dict(sample=1, lat=22, lon=108))
+        mission.pose.return_value = dict(stable=True, feedback=False)
+        segment.advance(dict(sample=2, lat=22, lon=108.0001))
+        mission.capture.assert_not_called()
+        mission.pose.return_value = dict(stable=True, feedback=True)
+        self.link.mode = 4
+        with self.assertRaisesRegex(RuntimeError, '指点模式'):
+            segment.advance(dict(sample=3, lat=22, lon=108.00011))
+        mission.capture.assert_not_called()
+        self.link.mode = 18
+        segment.advance(dict(sample=4, lat=22, lon=108.00012))
+        mission.capture.assert_called_once_with(dict(from_point='P1', to_point='P2', distance_m=10),
+                                                dict(stable=True, feedback=True))
+        self.assertEqual(self.link.sent, [])
 
     def test_takeoff_point_land(self):
         self.flight.takeoff(3)
