@@ -1,0 +1,62 @@
+# Prime 通信协议
+
+## 会话与路由
+
+[设备遥测](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/prime.py) 在 prime.json 的 url 上注册。启用 business 后，[业务客户端](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/prime_business.py) 分别连接该地址下的 control 和 data。平台复用 OS 控制连接，另建数据连接。Prime 按角色、身份和通道路由，设备须在平台授权列表内。
+
+业务握手依次为 `pcb.open → pcb.challenge → pcb.auth → pcb.ready`。双方按通道和本次挑战派生会话密钥，后续 `pcb.frame` 承载加密消息。重连后重新握手。请求使用 device_id 指定注册号，request_id 关联本次应答，run_id 标识业务运行。消息动作与路由限制见 [Prime 路由器](https://github.com/jieduanzhe/apexnova-prime/blob/main/server/pcb-router.js)。
+
+| 通道 | 发起端与动作 | 接收结果与关键字段 |
+| --- | --- | --- |
+| control | API `pcb.device.query` | `pcb.device.info` 返回 mode、active、home |
+| control | API `pcb.run.submit` | 携带 run_id、mission_pack，`pcb.run.ack` 带 status 和 snapshot 或 error |
+| control | API `pcb.run.query` | `pcb.run.snapshot` 返回运行、事件与照片清单 |
+| control | PCB `pcb.run.event` | run_id、event，断线或事件缺失时重新查询快照 |
+| data | API `pcb.photo.request` | run_id、capture_id、字节 offset，`pcb.photo.chunk` 回传同一 offset 与 Base64 bytes |
+| data | PCB `pcb.log.batch` | batches 内为同会话批次，`pcb.log.ack` 逐批确认，见 [日志协议](05_日志模块设计.md) |
+
+业务状态 200 表示本次请求成功，400 表示输入错误，404 表示运行或原图缺失，409 包括冲突、占用和预检不可用。应结合 error 判断。板端兼容 HTTP 接口对 Unavailable 返回 503。HTTP 的 `POST /runs` 和 `GET /runs/{run_id}` 用于本地兼容联调。
+
+## 原图归档
+
+API 从偏移 0 开始，按实际收到的字节数推进。拒绝偏移不符、空块或超出剩余长度的数据。整图长度与 SHA-256 均匹配后写入对象存储并登记元数据。以 run_id 和 capture_id 核对已归档照片，失败时保留 ARCHIVING 状态。见 [平台派发器](https://github.com/jieduanzhe/apexnova-tianshu-api/blob/master/src/main/java/com/tianshu/platform/api/customer/tasks/drone/PcbTaskDispatch.java)。
+
+## 普通任务包字段
+
+| 任务包字段 | 类型 | 定义 |
+| --- | --- | --- |
+| `version` | 整数 | 必填，当前为 `1`。 |
+| `run_id` | 字符串 | 必填，使用带连字符的小写 UUID。每次新执行使用新 ID。同一 ID 重交相同任务包会返回已有记录，提交不同任务包会收到 状态 409。 |
+| `device_id` | 字符串 | 必填，须与当前 PCB 绑定的设备注册号 一致。 |
+| `flight` | 对象 | 必填，定义起飞、有序航点和收尾动作。 |
+| `payload` | 对象 | 必填，定义云台角度基准和拍照动作。 |
+
+### 飞行部分 `flight`
+
+| 字段 | 类型 | 定义 |
+| --- | --- | --- |
+| `takeoff.height_m` | 数值 | 必填，起飞目标高度，2～50 m。 |
+| `takeoff.height_ref` | 字符串 | 必填，固定为 `HOME_RELATIVE`，表示相对飞控 Home 的高度。 |
+| `points` | 数组 | 必填，按飞行顺序排列。至少 1 个航点，上限由 PCB 的 `config.json` 中的 `max_waypoints` 决定，默认 100。 |
+| `points[].id` | 字符串 | 必填，同一任务内唯一，长度为 1～32 个字符。 |
+| `points[].lat`、`points[].lon` | 数值 | 必填，WGS84 经纬度，单位为十进制度。纬度为 −89.99～89.99，经度为 −180～180。 |
+| `points[].height_ref`、`points[].height_m` | 字符串、数值 | 必填。`HOME_RELATIVE` 表示相对 Home 高度，范围 2～50 m。`MSL` 表示海拔高度，范围 −400～5000 m。 |
+| `points[].speed_mps` | 数值 | 必填，指点飞行速度，0.3～8 m/s。 |
+| `points[].hold_s` | 数值 | 可选，默认 `0`。到点和点位拍照动作之后的停留时间，0～32767 秒。 |
+| `finish` | 字符串 | 必填，正常收尾动作。`RTL` 返航、`HOLD` 悬停、`LAND` 原地降落。 |
+| `failure_finish` | 字符串 | 可选，异常时的收尾动作，可选值同 `finish`，默认 `RTL`。 |
+
+### 吊舱部分 `payload`
+
+| 字段 | 类型 | 定义 |
+| --- | --- | --- |
+| `yaw_ref` | 字符串 | 必填，固定为 `TRUE_NORTH`。航向角以真北为 0°，顺时针增加，范围 0～360°。 |
+| `pitch_convention` | 字符串 | 必填，固定为 `DOWN_POSITIVE`。俯仰角以水平为 0°，向下为正，范围 −90～90°。 |
+| `actions` | 数组 | 必填，可传空数组。PCB 根据点位和航段与飞行顺序关联动作。 |
+
+| 动作 `type` | 字段 | 执行方式 |
+| --- | --- | --- |
+| `SINGLE` | `at`、`yaw_deg`、`pitch_deg` | `at` 是航点 ID。同一航点最多配置一个单拍动作。PCB 确认到点和云台稳定后触发。 |
+| `DISTANCE` | `from`、`to`、`interval_m`、`pose` 或 `pose_from` | `from` 和 `to` 须对应飞行顺序中的两个相邻航点，同一航段最多配置一个定距动作。PCB 在飞行途中按累计水平里程触发，间隔为 0.5～100 m。 |
+
+定距航段的两点水平距离须大于 0 m、至多 500 m，且水平距离除以拍照间隔的比值须不超过 250。使用 `pose` 时，传入带 `yaw_deg` 和 `pitch_deg` 的对象。使用 `pose_from` 时，填写 `from` 对应的起点 ID，并为该起点配置 `SINGLE` 动作，PCB 会复用其云台角度。
