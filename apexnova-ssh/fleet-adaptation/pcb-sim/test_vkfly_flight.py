@@ -1,0 +1,91 @@
+"""Offline NJ535S mission path. No hardware or network."""
+import time
+from unittest import TestCase
+from unittest.mock import patch
+from types import SimpleNamespace
+from pcb.config_model import defaults
+from pcb.j14 import J14Telemetry
+from pcb.j14_commands import MISSION_IDS, command_frame
+from pcb.vkfly_flight import VKFlyFlight
+
+
+class FakeLink:
+    mode, armed, height, reason, reject = 11, False, 0, 6, False
+
+    def __init__(self):
+        self.sent = []
+
+    def snapshot(self):
+        def msg(**data):
+            return dict(fresh=True, data=dict(sys=1, comp=1, check_status='VALID', rx_monotonic_ns=time.monotonic_ns(), **data))
+        messages = dict(HEARTBEAT=msg(autopilot=30, type=2, custom_mode=self.mode,
+                                      base_mode=1, system_status=4 if self.armed else 3),
+                        GPS_INPUT=msg(fix_type=3), SYS_STATUS=msg(errors_count1=0, errors_count2=0),
+                        ATTITUDE=msg(roll=0, pitch=0, yaw=0), VKFMU_STATUS=msg(loiter_reason=self.reason),
+                        GLOBAL_POSITION_INT=msg(lat=220000000, lon=1080000000, alt=80000, relative_alt=self.height,
+                                                vx=0, vy=0, vz=0, time_boot_ms=time.monotonic_ns() // 1000000))
+        if self.mode == 19:
+            self.mode, self.armed, self.height = 11, False, 0
+        return dict(connected=True, messages=messages)
+
+    def mission_command(self, request):
+        op = request['operation']
+        self.sent.append(op)
+        with patch.dict('sys.modules', {'j14_telemetry_rx': SimpleNamespace(mav_crc=lambda *_: 123)}):
+            frame = command_frame(request, 1)
+        assert frame[7] == (75 if op == 'point' else 76)
+        if not self.reject:
+            if op == 'arm': self.armed, self.mode = True, 10
+            if op == 'takeoff': self.height, self.reason, self.mode = 3000, 9, 11
+            if op == 'point': self.mode = 18
+            if op == 'land': self.mode = 19
+        return dict(ok=not self.reject, wire_request_confirmed=True, sys=1, comp=1, msg='COMMAND_ACK',
+                    command=MISSION_IDS[op], result=2 if self.reject else 0)
+
+
+class TestVKFly(TestCase):
+    def setUp(self):
+        self.link = FakeLink()
+        self.flight = VKFlyFlight(self.link, defaults()['flight']['timing'])
+        self.point = dict(lat=22, lon=108, height_m=3)
+
+    def test_takeoff_point_land(self):
+        self.flight.takeoff(3)
+        self.flight.reposition(self.point, 1)
+        self.assertEqual(self.flight.finish('LAND'), 'LAND_LANDED')
+        self.assertEqual(self.link.sent, ['arm', 'takeoff', 'point', 'land'])
+
+    def test_vendor_status(self):
+        from pcb.j14 import telemetry_values
+        for status, expected in [(3, False), (4, True), (5, None), (None, None), ('4', None)]:
+            heartbeat = self.flight.heartbeat()
+            heartbeat.update(base_mode=1, system_status=status)
+            self.assertIs(self.flight.armed(), expected)
+            self.assertIs(telemetry_values(self.flight.snapshot['messages'])['armed'], expected)
+        self.flight.snapshot['messages']['HEARTBEAT']['fresh'] = False
+        self.assertIsNone(self.flight.armed())
+
+    def test_no_takeoff_if_already_climbing_or_mode_changed(self):
+        for mode, height in [(10, 1500), (18, 0)]:
+            self.link.mode, self.link.armed, self.link.height = mode, True, height
+            self.flight.start_mode = 11
+            self.flight.poll(0)
+            with self.assertRaises(RuntimeError):
+                self.flight._armed_ground()
+        self.assertFalse(self.link.sent)
+
+    def test_takeover(self):
+        self.link.mode, self.link.armed = 4, True
+        with self.assertRaises(RuntimeError):
+            self.flight.reposition(self.point, 1)
+        self.assertFalse(self.link.sent)
+
+    def test_rejection(self):
+        self.link.reject = True
+        with self.assertRaises(RuntimeError):
+            self.flight.takeoff(3)
+        self.assertEqual(self.link.sent, ['arm'])
+
+    def test_dashboard_cannot_call_mission(self):
+        with self.assertRaises(ValueError):
+            J14Telemetry({}).command(dict(command='vkfly-mission', operation='arm'))

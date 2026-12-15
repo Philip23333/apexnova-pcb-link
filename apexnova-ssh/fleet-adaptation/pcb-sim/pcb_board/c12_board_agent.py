@@ -23,6 +23,10 @@ def angle_packet(template, angle):
     return frame + f'{sum(frame) & 255:02X}'.encode('ascii')
 
 
+class PoseUnstable(protocol.ControlError):
+    """Only raised by the mission gate before a transport write."""
+
+
 class MissionDriver(HardwareDriver):
     def __init__(self, config):
         super().__init__()
@@ -143,20 +147,31 @@ class MissionDriver(HardwareDriver):
             raise RuntimeError('C12 动作槽被占用')
 
     def stable(self, after, targets):
+        return self.pose_failure(after, targets) is None
+
+    def pose_failure(self, after, targets):
         now = time.monotonic()
-        age = self.config['pose_max_age_s']
-        window = self.config['pose_window_s']
-        if not self.pose_feedback[0] or now - self.pose_feedback[0] > age:
-            return False
-        samples = [(tick, values) for tick, values in self.pose_feedback[1] if tick > after and now - tick <= window]
-        if len(samples) < self.config['pose_min_samples'] or samples[-1][0] - samples[0][0] < self.config['pose_span_s']:
-            return False
+        latest, history = self.pose_feedback
+        cfg = self.config
+        if not latest or now - latest > cfg['pose_max_age_s']:
+            return dict(reason='stale', age_s=now - latest if latest else None,
+                        limit_s=cfg['pose_max_age_s'])
+        samples = [(tick, values) for tick, values in history
+                   if tick > after and now - tick <= cfg['pose_window_s']]
+        span = samples[-1][0] - samples[0][0] if samples else 0
+        stats = dict(samples=len(samples), span_s=span, age_s=now - latest)
+        if len(samples) < cfg['pose_min_samples']:
+            return dict(stats, reason='samples', minimum=cfg['pose_min_samples'])
+        if span < cfg['pose_span_s']:
+            return dict(stats, reason='span', minimum_s=cfg['pose_span_s'])
         for axis, values in zip(('yaw', 'pitch', 'roll'), zip(*(sample[1] for sample in samples))):
-            if max(values) - min(values) > self.config['pose_drift_deg']:
-                return False
-            if axis in targets and max(abs(value - targets[axis]) for value in values) > self.config['pose_error_deg']:
-                return False
-        return True
+            drift = max(values) - min(values)
+            error = max(abs(value - targets[axis]) for value in values) if axis in targets else None
+            if drift > cfg['pose_drift_deg'] or (error is not None and error > cfg['pose_error_deg']):
+                return dict(stats, reason='drift' if drift > cfg['pose_drift_deg'] else 'error',
+                            axis=axis, drift_deg=drift, error_deg=error, target_deg=targets.get(axis),
+                            drift_limit_deg=cfg['pose_drift_deg'], error_limit_deg=cfg['pose_error_deg'])
+        return None
 
     async def move(self, targets):
         for axis, value in targets.items():
@@ -196,11 +211,21 @@ class MissionDriver(HardwareDriver):
             self.stable_action = action_id
         return {'stable': True, 'feedback': True, **values}
 
+    def check_shutter_pose(self, envelope, stage):
+        reader = envelope.get('mission_reader')
+        if reader is not None and (reader.at_eof() or reader.exception() is not None):
+            raise protocol.ControlError('task_closed', 'C12 拍照请求连接已断开', 409)
+        failure = self.pose_failure(*envelope['mission_pose'])
+        if failure:
+            if self.journal:
+                self.journal.record('c12', 'SHUTTER_POSE_UNSTABLE', 'LOCAL',
+                                    dict(failure, stage=stage, retry=envelope['retry']),
+                                    execution_id=self.run_id, action_id=envelope['id'])
+            raise PoseUnstable('pose_unstable', '快门前 C12 姿态已失稳', 409)
+
     def before_frame_send(self, packet, envelope):
         if packet == protocol.CAPTURE and 'mission_pose' in envelope:
-            after, targets = envelope['mission_pose']
-            if not self.stable(after, targets):
-                raise protocol.ControlError('pose_unstable', '快门前 C12 姿态已失稳', 409)
+            self.check_shutter_pose(envelope, 'before_send')
 
     def after_frame_send(self, packet, envelope):
         self.last_command_id = envelope.get('id')
@@ -210,7 +235,7 @@ class MissionDriver(HardwareDriver):
             self.journal.record('c12', kind, 'TX', envelope.get('mission_angle', {'priming': True} if envelope.get('priming') else {}),
                                 execution_id=self.run_id, action_id=envelope.get('id'), raw=packet, related_records=related)
 
-    async def capture(self, capture_id):
+    async def capture(self, capture_id, reader=None):
         if capture_id in self.captures:
             if 'sent' not in self.captures[capture_id]:
                 raise RuntimeError('C12 快门发送结果待核对')
@@ -218,13 +243,27 @@ class MissionDriver(HardwareDriver):
         if not self.pose_task or not self.pose_task.done():
             raise RuntimeError('C12 尚未到位')
         after, targets = self.pose_task.result(), self.active_pose[1]
-        if not self.stable(after, targets):
-            raise RuntimeError('C12 快门前姿态失稳')
         record = self.captures[capture_id] = {}
-        reply = await self.capture_once({
+        envelope = {
             'id': capture_id, 'expires_tick': time.monotonic() + self.config['capture_request_s'],
-            'mission_pose': (after, targets),
-        })
+            'mission_pose': (after, targets), 'mission_reader': reader, 'retry': 0,
+        }
+        while True:
+            try:
+                self.check_shutter_pose(envelope, 'before_baseline')
+                reply = await self.capture_once(envelope)
+                break
+            except PoseUnstable:
+                # Only the two pre-write gates raise this. Never replay an uncertain write.
+                now = time.monotonic()
+                if not envelope['retry']:
+                    envelope['expires_tick'] = min(envelope['expires_tick'], now + 2.0)
+                if envelope['retry'] >= 3 or now + .55 >= envelope['expires_tick']:
+                    raise
+                envelope['retry'] += 1
+                await asyncio.sleep(.55)
+                if time.monotonic() >= envelope['expires_tick']:
+                    raise
         if not reply.get('capture_sent'):
             raise RuntimeError('C12 快门发送结果待核对')
         record['sent'] = {'command_id': capture_id, 'captured_at': datetime.now(timezone.utc).isoformat()}
@@ -284,7 +323,7 @@ class MissionDriver(HardwareDriver):
                     else:
                         capture_id = str(UUID(request['capture_id']))
                         if op == 'capture':
-                            result = await self.capture(capture_id)
+                            result = await self.capture(capture_id, reader)
                         elif op == 'result':
                             result = await self.result(capture_id)
                         else:

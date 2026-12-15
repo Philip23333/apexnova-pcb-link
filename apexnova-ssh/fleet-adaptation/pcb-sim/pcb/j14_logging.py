@@ -41,7 +41,7 @@ class J14Log:
             self.link()
         state = None
         if name == 'HEARTBEAT':
-            state = (packet.get('custom_mode'), packet.get('base_mode', 0) & 128)
+            state = (packet.get('custom_mode'), packet.get('system_status'))
         elif name in {'GPS_RAW_INT', 'GPS2_RAW', 'GPS_INPUT'}:
             state = packet.get('fix_type')
         elif name == 'MISSION_CURRENT':

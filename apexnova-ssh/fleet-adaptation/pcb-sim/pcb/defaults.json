@@ -1,5 +1,7 @@
 {
   "service": {
+    "_说明_photo_chunk_kib": "Prime 原图每次最多读取的大小，整数 64～2048 KiB。默认 1024 KiB（1 MiB），不足一块按实际长度发送。",
+    "photo_chunk_kib": 1024,
     "_说明_host": "任务服务监听地址，填写有效 IPv4 地址或主机名",
     "host": "127.0.0.1",
     "_说明_port": "任务 HTTP 端口，整数 [1, 65535]",
@@ -12,7 +14,7 @@
     "token_file": "token"
   },
   "flight": {
-    "_说明_mode": "任务飞控来源，simulation 为仿真，real 为真实设备（当前任务入口锁定）",
+    "_说明_mode": "任务飞控来源，simulation 为仿真，real 为 VKFly 真实设备（需启用 J14 并通过预检）",
     "mode": "simulation",
     "j14": {
       "_说明_enabled": "启用 J14 遥测，true 开启，false 关闭",

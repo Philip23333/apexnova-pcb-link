@@ -63,7 +63,29 @@ def telemetry_frames(snapshot):
                   message='飞控心跳正常' if connected else '飞控心跳不可用')
     if connected and not valid:
         health['message'] = '飞控心跳正常，定位无效'
-    live = dict(type='live', source='pcb-j14',
+    # J14 reports sample ages in seconds. Preserve missing/stale readings as invalid.
+    freshness = {}
+    for name in ('GLOBAL_POSITION_INT', 'GPS_INPUT', 'HEARTBEAT', 'SYS_STATUS'):
+        entry = messages.get(name, {})
+        seconds = scaled(entry, 'age_s')
+        age_ms = round(seconds * 1000) if seconds is not None and seconds >= 0 else None
+        freshness[name] = dict(age_ms=age_ms, fresh=connected and entry.get('fresh') is True
+                               and age_ms is not None and age_ms <= 3000)
+    # TianShu reads faults from health. Never turn absent or stale counters into zeros.
+    status = freshness['SYS_STATUS']
+    health['freshness'] = freshness
+    counters = {f'errors_count{i}': system.get(f'errors_count{i}') for i in range(1, 5)}
+    if (status['fresh'] and system.get('check_status') == 'VALID'
+            and all(type(v) is int and 0 <= v <= 65535 for v in counters.values())):
+        warnings = [f'{key}=0x{value:04X}' for key, value in counters.items() if value]
+        health['faults'] = dict(counters, messages=warnings)
+    else:
+        warnings = ['SYS_STATUS 缺失、过期或故障码不完整']
+        health['faults'] = dict(messages=warnings)
+    if warnings:
+        health['level'] = 'WARN'
+        health['message'] += '，' + '，'.join(warnings)
+    live = dict(type='live', source='pcb-j14', freshness=freshness,
                 pose=dict(location, yaw=angles['yaw'], valid=valid, localized=valid,
                           source='gps' if valid else None),
                 nav=dict(state=mode.lower() if mode else 'lost', message=mode or ''),

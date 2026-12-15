@@ -11,16 +11,22 @@ def device_target(target, config):
     north = config.get('north_offset_deg')
     if type(north) not in (int, float) or not 0 <= north < 360:
         raise ValueError('gimbal.c12.north_offset_deg 须为 0 至小于 360 的实测真北角')
-    device = {'yaw': round((target['yaw_deg'] - north + 180) % 360 - 180, 2),
-              'pitch': round(-target['pitch_deg'], 2)}
+    if 'body_yaw_deg' in target:
+        yaw = target['body_yaw_deg']
+        if type(yaw) not in (int, float) or not -180 <= yaw <= 180:
+            raise ValueError('C12 机头相对角无效')
+    else:
+        yaw = (target['yaw_deg'] - north + 180) % 360 - 180
+    device = {'yaw': yaw, 'pitch': -target['pitch_deg']}
     for axis, value in device.items():
         minimum, maximum = config[axis + '_limits_deg']
         if not minimum <= value <= maximum:
             raise ValueError(f'C12 {axis} 目标 {value}° 超出设备行程 {minimum}° 至 {maximum}°')
-    return device
+    return {axis: round(value, 2) for axis, value in device.items()}
 
 
 class C12Camera:
+    uses_body_yaw = True
     requires_attitude = False
     deferred_media = True
     shutter_event = 'SHUTTER_INTENT'
@@ -71,7 +77,10 @@ class C12Camera:
             target = device_target(details['target'], self.config)
             result = self.exchange('pose', target=target, action_id=details['action_id'])
             if result.get('feedback'):
-                result['yaw_deg'] = round((result['yaw'] + self.config['north_offset_deg']) % 360, 2)
+                if 'body_yaw_deg' in details['target']:
+                    result['body_yaw_deg'] = result['yaw']
+                else:
+                    result['yaw_deg'] = round((result['yaw'] + self.config['north_offset_deg']) % 360, 2)
                 result['pitch_deg'] = -result['pitch']
             return result
         if op != 'capture':

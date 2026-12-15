@@ -25,7 +25,7 @@ class J14TelemetryTest(TestCase):
         self.tick = time.monotonic_ns()
         self.status = dict(ok=True, service='j14-gpio', rx_mode='sampling',
                            rx_frames={'HEARTBEAT': 10}, crc_rejects=0, tx_complete=0, latest={
-            'HEARTBEAT': dict(sys=1, comp=1, rx_monotonic_ns=self.tick, base_mode=1, custom_mode=3),
+            'HEARTBEAT': dict(sys=1, comp=1, rx_monotonic_ns=self.tick, base_mode=1, system_status=3, custom_mode=3),
             'ATTITUDE': dict(sys=1, comp=1, rx_monotonic_ns=self.tick, roll_deg=-.7, pitch_deg=.8, yaw_deg=-70),
             'SYS_STATUS': dict(sys=1, comp=1, rx_monotonic_ns=self.tick, voltage_battery_raw=4830, battery_pct=None),
         })

@@ -20,6 +20,7 @@ FIELD_DEFINITIONS = [
     ('arrival.fine_speed_mps', '微调速度', 'm/s', 0, None, False),
     ('arrival.max_fine_adjustments', '单点微调轮数上限', '次', 1, None, True),
     ('arrival.max_attempts', '单点指点次数上限', '次', 1, None, True),
+    ('service.photo_chunk_kib', 'Prime 原图分块上限', 'KiB', 64, 2048, True),
     ('service.port', '任务 HTTP 端口', '', 1, 65535, True),
     ('flight.sitl_port', '任务 SITL 端口', '', 1, 65535, True),
     ('flight.heartbeat_max_age_s', '等待飞控心跳上限', 's', 3, 15, False),
@@ -306,5 +307,6 @@ def validate_config(doc, version='current'):
 
 
 _PACKAGE_DEFAULTS = defaults()
+PHOTO_CHUNK_KIB = _PACKAGE_DEFAULTS['service']['photo_chunk_kib']
 LOG_DEFAULTS = _PACKAGE_DEFAULTS['logging']
 FIELDS = [(*definition, at(_PACKAGE_DEFAULTS, definition[0])) for definition in FIELD_DEFINITIONS]

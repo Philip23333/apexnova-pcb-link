@@ -137,3 +137,78 @@ class ProductionDriverContractTest(IsolatedAsyncioTestCase):
             await driver.handle_task(reader, writer)
         self.assertIsNone(driver.owner)
         self.assertEqual(driver.captures, {})
+
+    def shutter_driver(self):
+        cfg = json.loads((Path(__file__).parent / 'c12-agent.example.json').read_text())
+        cfg.pop('logging')
+        driver = self.board.MissionDriver(cfg)
+        driver.transport = Mock()
+        driver.transport.is_closing.return_value = False
+        driver.pose_task = Mock()
+        driver.pose_task.result.return_value = time.monotonic() - 2
+        driver.active_pose = ('action', {'yaw': 0, 'pitch': -45})
+        driver.journal = Mock()
+        driver._observe_photo = AsyncMock()
+        self.baseline = self.enterContext(patch.object(self.control.photo, 'list_photos', new=AsyncMock(return_value={})))
+        self.samples(driver)
+        return driver
+
+    def samples(self, driver, drift=.8):
+        driver.pose_tick = time.monotonic()
+        driver.pose_samples.clear()
+        driver.pose_samples.extend((driver.pose_tick - i * .05, (2.5, -45, drift * (i % 2)))
+                                   for i in reversed(range(6)))
+
+    async def test_shutter_pose_lost_during_baseline_then_recovered(self):
+        driver = self.shutter_driver()
+        def baseline(deadline):
+            if self.baseline.await_count == 1:
+                self.samples(driver, 1.1)
+            return {}
+        self.baseline.side_effect = baseline
+        with patch.object(self.board.asyncio, 'sleep', new=AsyncMock(side_effect=lambda _: self.samples(driver))):
+            sent = await driver.capture('id')
+        await driver.wait_photo_completion()
+        self.assertEqual(await driver.capture('id'), sent)
+        self.assertEqual(self.baseline.await_count, 2)
+        driver.transport.sendto.assert_called_once_with(self.control.protocol.CAPTURE)
+        failure = driver.journal.record.call_args_list[0].args[3]
+        self.assertEqual((failure['stage'], failure['axis'], failure['drift_deg']), ('before_send', 'roll', 1.1))
+
+    async def test_shutter_persistent_failure_stops_after_three_rechecks(self):
+        driver = self.shutter_driver()
+        driver.pose_tick -= 1
+        with patch.object(self.board.asyncio, 'sleep', new=AsyncMock()) as delay:
+            with self.assertRaises(self.board.PoseUnstable):
+                await driver.capture('id')
+            self.assertEqual(delay.await_count, 3)
+        self.assertEqual(driver.journal.record.call_args.args[3]['reason'], 'stale')
+        self.baseline.assert_not_awaited()
+        driver.transport.sendto.assert_not_called()
+
+    async def test_shutter_uncertain_write_never_retried(self):
+        driver = self.shutter_driver()
+        driver.transport.sendto.side_effect = OSError('transport')
+        for _ in range(2):
+            with self.assertRaises(RuntimeError):
+                await driver.capture('id')
+        driver.transport.sendto.assert_called_once()
+
+    async def test_shutter_disconnect_during_baseline(self):
+        driver = self.shutter_driver()
+        reader = asyncio.StreamReader()
+        self.baseline.side_effect = lambda _: reader.feed_eof()
+        with self.assertRaises(self.control.protocol.ControlError) as error:
+            await driver.capture('id', reader)
+        self.assertEqual(error.exception.code, 'task_closed')
+        driver.transport.sendto.assert_not_called()
+
+    async def test_shutter_recheck_preserves_shorter_request_deadline(self):
+        driver = self.shutter_driver()
+        driver.config['capture_request_s'] = .2
+        driver.pose_tick -= 1
+        with patch.object(self.board.asyncio, 'sleep', new=AsyncMock()) as delay:
+            with self.assertRaises(self.board.PoseUnstable):
+                await driver.capture('id')
+            delay.assert_not_awaited()
+        driver.transport.sendto.assert_not_called()

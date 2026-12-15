@@ -7,6 +7,9 @@ import time
 from datetime import datetime, timezone
 
 
+from .vkfly_state import vkfly_armed
+
+
 MAX_STATUS_BYTES = 64 * 1024
 
 
@@ -16,6 +19,17 @@ class J14Telemetry:
         self.command_lock = threading.Lock()
 
     def command(self, request):
+        from .j14_commands import COMMANDS
+        if not isinstance(request, dict) or request.get('command') not in COMMANDS:
+            raise ValueError('不支持的观测页指令')
+        return self._exchange(request)
+
+    def mission_command(self, request):
+        from .j14_commands import validate_mission
+        validate_mission(request)
+        return self._exchange(request)
+
+    def _exchange(self, request):
         from .j14_commands import validate_request
         validate_request(request)
         if not self.config['enabled']:
@@ -101,10 +115,9 @@ def telemetry_values(messages):
     attitude = fresh('ATTITUDE')
     position = fresh('GLOBAL_POSITION_INT')
     system = fresh('SYS_STATUS')
-    base_mode = heartbeat.get('base_mode')
     voltage = number(system.get('voltage_battery_raw'))
     # VKFly SYS_STATUS uses centivolts, as specified by the NJ535S vendor protocol.
-    return dict(armed=bool(base_mode & 128) if type(base_mode) is int else None,
+    return dict(armed=vkfly_armed(heartbeat),
                 custom_mode=heartbeat.get('custom_mode'), autopilot=heartbeat.get('autopilot'),
                 system_status=heartbeat.get('system_status'),
                 roll_deg=number(attitude.get('roll_deg')), pitch_deg=number(attitude.get('pitch_deg')),

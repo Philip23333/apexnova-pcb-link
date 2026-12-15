@@ -247,7 +247,9 @@ class Mission:
         attitude = self.flight.attitude() if self.flight is not None else None
         if self.camera.requires_attitude and not attitude:
             return None
-        angles = {axis: target[axis] for axis in ('yaw_deg', 'pitch_deg')}
+        yaw_key = 'body_yaw_deg' if (getattr(self.camera, 'uses_body_yaw', False)
+                                     and 'body_yaw_deg' in target) else 'yaw_deg'
+        angles = {axis: target[axis] for axis in (yaw_key, 'pitch_deg')}
         action_id = str(uuid5(UUID(self.pack['run_id']), json.dumps(context, sort_keys=True)))
         if self.pose_action != action_id:
             self.pose_action = action_id
@@ -437,7 +439,7 @@ class Mission:
         except Exception as error:
             result = self.flight.mode() if self.flight else None
             self.event('FAILURE', reason=str(error), mode=result)
-            if owns_flight and self.flight.mode() == 'GUIDED' and self.flight.armed():
+            if owns_flight and self.flight.mode() in ('GUIDED', 'GUIDE') and self.flight.armed() and not getattr(self.flight, 'command_uncertain', False):
                 try:
                     result = self.flight.finish(flight_config.get('failure_finish', 'RTL'))
                 except Exception as finish_error:

@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from websocket import create_connection
 
-from .config_model import LOG_DEFAULTS
+from .config_model import LOG_DEFAULTS, PHOTO_CHUNK_KIB
 
 LOG = logging.getLogger(__name__)
 
@@ -73,7 +73,8 @@ class Session:
 
 
 class PrimeBusiness:
-    def __init__(self, config, mode, log_settings=None):
+    def __init__(self, config, mode, log_settings=None, *, photo_chunk_kib=PHOTO_CHUNK_KIB):
+        self.photo_chunk_bytes = photo_chunk_kib * 1024
         self.log_settings = log_settings or {}
         self.device = config['device_id']
         self.key = bytes.fromhex(config['key'])
@@ -182,7 +183,7 @@ class PrimeBusiness:
                     raise KeyError(capture)
             with (self.registry.root / run_id / (capture + '.jpg')).open('rb') as image:
                 image.seek(offset)
-                chunk = image.read(256 * 1024)
+                chunk = image.read(self.photo_chunk_bytes)
             return dict(reply, status=200, offset=offset, bytes=base64.b64encode(chunk).decode())
         except (KeyError, OSError, ValueError, TypeError, OverflowError):
             return dict(reply, status=404, error='原图不存在')

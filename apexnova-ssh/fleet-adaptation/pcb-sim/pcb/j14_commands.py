@@ -1,4 +1,4 @@
-"""Fixed NJ535S queries and confirmed, one-second motor tests."""
+"""NJ535S queries, motor tests and typed mission operations."""
 import math
 import struct
 
@@ -7,7 +7,29 @@ QUERIES = {'read-version': (53006, 'VK_COMP_VERSION'),
 COMMANDS = {'read-system-id', 'motor-test', *QUERIES}
 
 
+MISSION_IDS = {'arm': 400, 'takeoff': 22, 'point': 192, 'rtl': 20, 'land': 21}
+
+
+def validate_mission(request):
+    op = request.get('operation')
+    if request.get('command') != 'vkfly-mission' or op not in MISSION_IDS:
+        raise ValueError('未知 VKFly 任务动作')
+    bounds = {}
+    if op in ('point', 'takeoff'):
+        bounds['height'] = (2, 50)
+    if op == 'point':
+        bounds.update(lat=(-89.99, 89.99), lon=(-180, 180), speed=(.01, 8))
+    if set(request) != {'command', 'operation'} | bounds.keys():
+        raise ValueError('VKFly 任务字段不匹配')
+    for key, (low, high) in bounds.items():
+        if type(request[key]) not in (float, int) or not low <= request[key] <= high:
+            raise ValueError('VKFly 参数无效 ' + key)
+    return request
+
+
 def validate_request(request):
+    if isinstance(request, dict) and request.get('command') == 'vkfly-mission':
+        return validate_mission(request)
     if not isinstance(request, dict) or request.get('command') not in COMMANDS:
         raise ValueError('不支持的飞控指令')
     if request['command'] == 'motor-test':
@@ -27,7 +49,23 @@ def validate_request(request):
 def command_frame(request, sequence):
     from j14_telemetry_rx import mav_crc
     validate_request(request)
-    if request['command'] == 'read-system-id':
+    if request['command'] == 'vkfly-mission':
+        op = request['operation']
+        cmd = MISSION_IDS[op]
+        if op == 'point':
+            payload = struct.pack('<4fiifH5B', request['speed'], 0, math.nan, 0,
+                                  round(request['lat'] * 1e7), round(request['lon'] * 1e7),
+                                  request['height'], cmd, 1, 1, 6, 0, 0)
+            message_id, extra = 75, 158
+        else:
+            params = [0.] * 7
+            if op == 'arm':
+                params[0] = 1
+            elif op == 'takeoff':
+                params[6] = request['height']
+            payload = struct.pack('<7fHBBB', *params, cmd, 1, 1, 0)
+            message_id, extra = 76, 152
+    elif request['command'] == 'read-system-id':
         payload = struct.pack('<hBB', -1, 1, 1) + b'MAV_SYS_ID'
         message_id, extra = 20, 214
     else:
@@ -52,6 +90,10 @@ def matches_reply(record, request):
     if (record.get('sys'), record.get('comp')) != (1, 1):
         return False
     command = request['command']
+    if command == 'vkfly-mission':
+        return (record.get('msg') == 'COMMAND_ACK' and record.get('command') == MISSION_IDS[request['operation']]
+                and record.get('target_system', 0) in (0, 255) and record.get('target_component', 0) in (0, 190)
+                and type(record.get('result')) is int and record['result'] != 5)
     if command == 'read-system-id':
         return (record.get('msg') == 'PARAM_VALUE' and record.get('param_id') == 'MAV_SYS_ID'
                 and record.get('param_type') == 1 and record.get('value') in range(1, 256))

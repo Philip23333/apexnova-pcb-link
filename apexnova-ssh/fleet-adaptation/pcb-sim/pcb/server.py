@@ -118,7 +118,10 @@ class Registry:
                 singles, segments = motor_photo_test.preflight(pack, self.settings), {}
             else:
                 singles, segments = validate(pack, self.vehicle['device_id'], self.max_waypoints)
-                self.preflight(singles, segments)
+                if self.settings.flight['mode'] == 'real':
+                    self.preflight(singles, segments, pack)
+                else:
+                    self.preflight(singles, segments)
             directory = self.root / run_id
             directory.mkdir()
             self.runs[run_id] = dict(pack=pack, status='QUEUED', events=[], photos=[])
@@ -241,9 +244,12 @@ def handler(registry, token):
 
 
 def build_registry(settings, journal=None):
-    def preflight(singles, segments):
+    def preflight(singles, segments, pack=None):
         if settings.flight['mode'] == 'real':
-            raise Unavailable('真实飞行任务通道已锁定')
+            from .vkfly_flight import check_pack
+            if not settings.flight['j14']['enabled'] or not pack:
+                raise Unavailable('真实飞行任务通道已锁定，缺少 J14 或任务包')
+            check_pack(pack, segments, telemetry, settings.flight['timing'])
         if settings.gimbal['mode'] == 'real':
             config = settings.gimbal['c12']
             for target in singles.values():
@@ -257,6 +263,9 @@ def build_registry(settings, journal=None):
                 raise Unavailable(f'C12 板端未就绪：{error}') from error
 
     def open_flight(run_id=None):
+        if settings.flight['mode'] == 'real':
+            from .vkfly_flight import VKFlyFlight
+            return VKFlyFlight(telemetry, settings.flight['timing'])
         if settings.flight['mode'] != 'simulation':
             raise Unavailable('真实飞行任务通道已锁定')
         from .flight import Flight
@@ -305,7 +314,8 @@ def main():
         config = json.loads(prime_config.read_text(encoding='utf-8'))
         if config.get('business') is True:
             from .prime_business import PrimeBusiness
-            business = PrimeBusiness(config, settings.flight['mode'], settings.logging)
+            business = PrimeBusiness(config, settings.flight['mode'], settings.logging,
+                                     photo_chunk_kib=settings.photo_chunk_kib)
     bridge_path = settings.logging.pop('log_socket', '')
     journal = None
     if os.environ.get('PCB_LOG_DISABLED') != '1':
