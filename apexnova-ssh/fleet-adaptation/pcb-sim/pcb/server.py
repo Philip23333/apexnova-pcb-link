@@ -316,7 +316,7 @@ def main():
         if config.get('business') is True:
             from .prime_business import PrimeBusiness
             business = PrimeBusiness(config, settings.flight['mode'], settings.logging,
-                                     photo_chunk_kib=settings.photo_chunk_kib)
+                                     photo_chunk_kib=settings.photo_chunk_kib, retention=settings.photo_retention)
     bridge_path = settings.logging.pop('log_socket', '')
     journal = None
     if os.environ.get('PCB_LOG_DISABLED') != '1':

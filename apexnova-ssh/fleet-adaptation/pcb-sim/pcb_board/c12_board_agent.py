@@ -14,7 +14,7 @@ from .c12_ftp import download
 from webcontrol.control import HardwareDriver
 
 from pcb.pcb_log import PcbLog
-from pcb.config_model import defaults, load_profile, merge, validate_logging, validate_number
+from pcb.config_model import defaults, load_profile, merge, shutter_retry_options, validate_logging, validate_number
 from pcb.c12_task_protocol import PROTOCOL_VERSION, REQUEST_LINE_BYTES, decode_request, encode
 
 
@@ -31,6 +31,7 @@ class MissionDriver(HardwareDriver):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        self.shutter_retry = shutter_retry_options(config)
         validate_number('attitude_retry_s', config.get('attitude_retry_s', 1), .001, None, False, 1)
         self.socket_path = Path(config['socket'])
         self.receipts = Path(config.get('media_receipts', '/home/neardi/c12-platform/state/pcb-photo-receipts'))
@@ -256,12 +257,14 @@ class MissionDriver(HardwareDriver):
             except PoseUnstable:
                 # Only the two pre-write gates raise this. Never replay an uncertain write.
                 now = time.monotonic()
+                policy = self.shutter_retry
+                interval = policy['interval_s']
                 if not envelope['retry']:
-                    envelope['expires_tick'] = min(envelope['expires_tick'], now + 2.0)
-                if envelope['retry'] >= 3 or now + .55 >= envelope['expires_tick']:
+                    envelope['expires_tick'] = min(envelope['expires_tick'], now + policy['window_s'])
+                if envelope['retry'] >= policy['max_retries'] or now + interval >= envelope['expires_tick']:
                     raise
                 envelope['retry'] += 1
-                await asyncio.sleep(.55)
+                await asyncio.sleep(interval)
                 if time.monotonic() >= envelope['expires_tick']:
                     raise
         if not reply.get('capture_sent'):

@@ -18,6 +18,14 @@
   "pose_error_deg": 3.0,
   "axis_timeout_s": 7,
   "capture_request_s": 3,
+  "shutter_retry": {
+    "_说明_max_retries": "快门写入前失稳额外复核次数，整数 [0, 20]，0 表示不重试",
+    "max_retries": 3,
+    "_说明_interval_s": "相邻复核间隔，有限数值 [0.01, 60] s",
+    "interval_s": 0.55,
+    "_说明_window_s": "首次失稳后的复核期限，有限数值 [0.01, 120] s，受原请求期限限制",
+    "window_s": 2.0
+  },
   "download_timeout_s": 10,
   "logging": {
     "device_id": "SIM00000000000000001",

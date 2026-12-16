@@ -28,7 +28,8 @@ AGENT_UNIT = 'c12-platform-board-agent.service'
 
 # key, caption, unit, minimum, maximum, integral, default
 GROUPS = {'arrival': '到点与重试', 'service': '任务接入', 'flight': '飞控',
-          'gimbal': '云台', 'logging': '日志采集', 'mission': '任务调度'}
+          'gimbal': '云台', 'logging': '日志采集', 'mission': '任务调度',
+          'photo_retention': '照片保留'}
 CONNECTION_FIELDS = (
     ('service.host', 'HTTP 监听地址', '127.0.0.1'),
     ('service.device_id', '设备编号', 'SIM00000000000000001'),

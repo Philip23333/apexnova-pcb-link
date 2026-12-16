@@ -74,6 +74,10 @@ FIELD_DEFINITIONS = [
     ('flight.timing.takeoff_seconds_per_m', '起飞每米等待', 's/m', 0.001, 3600, False),
     ('flight.timing.finish_mode_wait_s', '收尾模式切换等待', 's', 0.001, 3600, False),
     ('flight.timing.land_wait_s', '落地等待', 's', 0.001, 3600, False),
+    ('photo_retention.keep_days', '已归档副本保留期', '天', 1, 3650, True),
+    ('photo_retention.low_space_pct', '低空间告警阈值', '%', 0, 100, False),
+    ('photo_retention.sweep_interval_s', '归档清理检查周期', 's', 60, 86400, True),
+    ('mission.segment_window_pct', '定距拍照等待里程占比', '%', 1, 100, False),
     ('mission.pose_request_wait_s', '姿态请求等待', 's', 0.001, 3600, False),
     ('mission.segment_pose_wait_s', '航段姿态等待', 's', 0.001, 3600, False),
     ('mission.exposure_position_max_age_s', '曝光位置匹配时差', 's', 0.001, 3600, False),
@@ -183,6 +187,9 @@ def field_active(key, doc, version):
         return at(doc, 'gimbal.mode') == 'real'
     if key.startswith('gimbal.simulation.') or key in {'gimbal.pose_wait_s', 'gimbal.confirmation_wait_s', 'gimbal.start_wait_s', 'gimbal.stop_wait_s'}:
         return at(doc, 'gimbal.mode') == 'simulation'
+    if key in ('flight.timing.position_max_age_s', 'flight.timing.attitude_max_age_s',
+               'flight.timing.gps_max_age_s'):
+        return True
     if key.startswith('flight.'):
         return at(doc, 'flight.mode') == 'simulation'
     return True
@@ -205,6 +212,18 @@ def validate_number(key, value, low, high, integer, default):
         raise ValueError(f'{key} 低于允许范围')
     if high is not None and (value > high or value == high and exclusive_high):
         raise ValueError(f'{key} 超出允许范围')
+
+
+def shutter_retry_options(config):
+    options = config.get('shutter_retry', {})
+    baseline = dict(max_retries=3, interval_s=0.55, window_s=2.0)
+    if not isinstance(options, dict) or options.keys() - baseline.keys():
+        raise ValueError('shutter_retry 须为仅含 max_retries、interval_s、window_s 的对象')
+    values = {**baseline, **options}
+    for key, low, high, integer in [('max_retries', 0, 20, True), ('interval_s', .01, 60, False),
+                                    ('window_s', .01, 120, False)]:
+        validate_number('shutter_retry.' + key, values[key], low, high, integer, baseline[key])
+    return values
 
 
 def validate_runtime(doc, runtime):

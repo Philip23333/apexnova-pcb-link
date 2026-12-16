@@ -1,6 +1,6 @@
 {
   "service": {
-    "_说明_photo_chunk_kib": "Prime 原图每次最多读取的大小，整数 64～2048 KiB。默认 1024 KiB（1 MiB），不足一块按实际长度发送。",
+    "_说明_photo_chunk_kib": "Prime 原图每次最多读取的大小，整数 [64, 2048] KiB。默认 1024 KiB（1 MiB），不足一块按实际长度发送。",
     "photo_chunk_kib": 1024,
     "_说明_host": "任务服务监听地址，填写有效 IPv4 地址或主机名",
     "host": "127.0.0.1",
@@ -157,7 +157,17 @@
     "_说明_max_attempts": "单点指点次数上限，整数 [1, +∞) 次",
     "max_attempts": 3
   },
+  "photo_retention": {
+    "_说明_keep_days": "已确认归档的板端副本保留期，整数 [1, 3650] 天",
+    "keep_days": 7,
+    "_说明_low_space_pct": "可用空间低于此比例告警，有限数值 [0, 100] %",
+    "low_space_pct": 10,
+    "_说明_sweep_interval_s": "照片清理检查周期，整数 [60, 86400] s",
+    "sweep_interval_s": 3600
+  },
   "mission": {
+    "_说明_segment_window_pct": "定距触发后允许等待的里程占拍照间隔的比例，有限数值 [1, 100] %",
+    "segment_window_pct": 100,
     "_说明_pose_request_wait_s": "姿态请求等待，有限数值 (0.001, 3600] s",
     "pose_request_wait_s": 2,
     "_说明_segment_pose_wait_s": "航段姿态等待，有限数值 (0.001, 3600] s",

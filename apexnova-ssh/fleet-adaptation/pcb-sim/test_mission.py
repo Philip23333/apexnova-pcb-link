@@ -59,6 +59,18 @@ class SegmentDistanceTest(unittest.TestCase):
         future.set_result({})
         return future
 
+    def test_short_window_counts_miss_once_then_recovers(self):
+        self.segment.window_pct = 50
+        self.mission.pose.return_value = {'stable': False}
+        self.segment.advance(self.position(1, 11))
+        self.segment.advance(self.position(2, 15.1))
+        self.mission.pose.return_value = {'stable': True}
+        self.segment.advance(self.position(3, 16))
+        self.mission.capture.assert_not_called()
+        self.segment.advance(self.position(4, 20.1))
+        self.assertEqual(self.mission.capture.call_args.args[0]['distance_m'], 20)
+        self.assertEqual([e.args[0] for e in self.mission.event.call_args_list], ['MISSED'])
+
     def test_crossed_interval_triggers_and_carries_over_extra_distance(self):
         trigger = self.position(2, 10.8)
         self.mission.exposure_position.return_value = trigger

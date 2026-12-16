@@ -48,7 +48,7 @@ def load_service(args):
         gimbal['gimbal_prefix'] = gimbal.get('gimbal_prefix') or vehicle['gimbal_prefix']
         gimbal['camera_topic'] = gimbal.get('camera_topic') or vehicle['camera_topic']
 
-    return SimpleNamespace(photo_chunk_kib=service['photo_chunk_kib'],
+    return SimpleNamespace(photo_retention=config['photo_retention'], photo_chunk_kib=service['photo_chunk_kib'],
                            max_waypoints=max_waypoints, arrival=arrival, vehicle=vehicle,
                            flight=flight, gimbal=gimbal, sitl_port=sitl_port, logging=logging,
                            data=data, token_file=token_file, host=host, port=http_port, mission=config['mission'])

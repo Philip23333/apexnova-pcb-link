@@ -10,8 +10,10 @@ import tempfile
 import time
 from uuid import UUID
 
+from .config_model import defaults
+
 LOG = logging.getLogger(__name__)
-KEEP_SECONDS = 7 * 86400
+DEFAULT_POLICY = defaults()['photo_retention']
 
 
 def _verified(registry, device, run_id, capture, size, sha):
@@ -61,9 +63,10 @@ def confirm(registry, device, run_id, capture, size, sha):
         Path(tmp.name).unlink(missing_ok=True)
 
 
-def sweep(registry, device):
+def sweep(registry, device, policy=DEFAULT_POLICY):
+    keep_seconds = policy['keep_days'] * 86400
     space = shutil.disk_usage(registry.root)
-    if space.free < space.total * .10:
+    if space.free < space.total * policy['low_space_pct'] / 100:
         LOG.warning('PCB photo space low free_bytes=%d total_bytes=%d', space.free, space.total)
     for marker in registry.root.glob('*/*.archived.json'):
         if registry.active is not None:
@@ -73,7 +76,7 @@ def sweep(registry, device):
                 continue
             receipt = json.loads(marker.read_text(encoding='utf-8'))
             confirmed = receipt.pop('confirmed_at')
-            if (not math.isfinite(confirmed) or confirmed <= 0 or time.time() - confirmed < KEEP_SECONDS
+            if (not math.isfinite(confirmed) or confirmed <= 0 or time.time() - confirmed < keep_seconds
                     or receipt['device'] != device or marker.parent.name != receipt['run_id']
                     or marker.name != receipt['capture'] + '.archived.json'):
                 continue
@@ -87,10 +90,11 @@ def sweep(registry, device):
             LOG.warning('Keeping PCB photo %s: %s', marker.name, type(error).__name__)
 
 
-def maintain(registry, device):
+def maintain(registry, device, policy=None):
+    policy = DEFAULT_POLICY if policy is None else policy
     while True:
         try:
-            sweep(registry, device)
+            sweep(registry, device, policy)
         except OSError:
             LOG.exception('PCB photo storage unavailable')
-        time.sleep(3600)
+        time.sleep(policy['sweep_interval_s'])

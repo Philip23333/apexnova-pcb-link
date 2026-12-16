@@ -92,7 +92,9 @@ def errors(point, position):
 
 
 class Segment:
-    def __init__(self, mission, start, end, interval, pose, pose_wait_s=12, capture_wait_s=3):
+    def __init__(self, mission, start, end, interval, pose, pose_wait_s=12, capture_wait_s=3,
+                 *, window_pct=100):
+        self.window_pct = window_pct
         self.mission, self.start, self.end, self.pose = mission, start, end, pose
         self.pose_wait_s, self.capture_wait_s = pose_wait_s, capture_wait_s
         self.action = dict(from_point=start['id'], to_point=end['id'])
@@ -145,6 +147,11 @@ class Segment:
         while self.index < reached:
             self.mission.event('MISSED', **self.photo_context(), reason='累计里程跨过多个未拍间隔')
             self.index += 1
+        if (self.window_pct < 100 and self.index == reached
+                and self.travel_m >= (self.index + self.window_pct / 100) * self.interval):
+            self.mission.event('MISSED', **self.photo_context(), reason='超过定距拍照等待里程')
+            self.index += 1
+            return
         if self.pending is not None:
             return
         if self.body_frame and self.index != reached:
@@ -427,7 +434,8 @@ class Mission:
                     pose = action['pose'] if 'pose' in action else self.singles[action['pose_from']]
                     segment = Segment(self, prior, point, action['interval_m'], pose,
                                       max(self.timings['segment_pose_wait_s'], self.pose_wait_s),
-                                      self.camera.confirmation_wait_s)
+                                      self.camera.confirmation_wait_s,
+                                      window_pct=self.timings['segment_window_pct'])
                 try:
                     if segment:
                         segment.prepare()

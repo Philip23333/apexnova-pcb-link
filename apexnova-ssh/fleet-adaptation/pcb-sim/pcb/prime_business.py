@@ -77,7 +77,8 @@ class Session:
 
 
 class PrimeBusiness:
-    def __init__(self, config, mode, log_settings=None, *, photo_chunk_kib=PHOTO_CHUNK_KIB):
+    def __init__(self, config, mode, log_settings=None, *, photo_chunk_kib=PHOTO_CHUNK_KIB, retention=None):
+        self.retention = retention
         self.photo_chunk_bytes = photo_chunk_kib * 1024
         self.log_settings = log_settings or {}
         self.device = config['device_id']
@@ -95,7 +96,7 @@ class PrimeBusiness:
             raise ValueError('Prime device mismatch')
         self.registry = registry
         registry.notify = self.notify
-        threading.Thread(target=photo_retention.maintain, args=(registry, self.device),
+        threading.Thread(target=photo_retention.maintain, args=(registry, self.device, self.retention),
                          daemon=True, name='photo-retention').start()
         for channel in ('control', 'data'):
             threading.Thread(target=self.connect, args=(channel,), daemon=True, name='prime-' + channel).start()

@@ -26,15 +26,25 @@ class RetentionTest(TestCase):
         with patch('time.time', return_value=10000 + age):
             retention.sweep(self.registry, 'PCB')
 
+    def test_custom_retention_and_warning(self):
+        policy = dict(retention.DEFAULT_POLICY, keep_days=2, low_space_pct=20)
+        with patch('time.time', return_value=10000):
+            retention.confirm(*self.args)
+        with patch('shutil.disk_usage', return_value=SimpleNamespace(total=100, free=15)), \
+                patch('time.time', return_value=10000 + 2 * 86400), \
+                self.assertLogs('pcb.photo_retention', level='WARNING'):
+            retention.sweep(self.registry, 'PCB', policy)
+        self.assertFalse(self.image.exists())
+
     def test_confirmed_only_after_seven_days(self):
         self.sweep(9999999)
         self.assertTrue(self.image.exists())
         with patch('time.time', return_value=10000):
             retention.confirm(*self.args)
         retention.confirm(*self.args)
-        self.sweep(retention.KEEP_SECONDS - 1)
+        self.sweep(7 * 86400 - 1)
         self.assertTrue(self.image.exists())
-        self.sweep(retention.KEEP_SECONDS)
+        self.sweep(7 * 86400)
         self.assertFalse(self.image.exists())
 
     def test_reject_bad_receipt_and_changed_image(self):

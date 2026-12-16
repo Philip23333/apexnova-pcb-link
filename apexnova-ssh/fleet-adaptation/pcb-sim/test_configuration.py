@@ -16,6 +16,32 @@ class SharedConfigurationTest(TestCase):
         self.path.write_text(json.dumps({'flight': {'mode': 'real'}, 'gimbal': {'mode': 'real'},
                                          'arrival': {'stable_s': 2}}))
 
+    def test_real_timing_and_retention_overrides(self):
+        doc = json.loads(self.path.read_text())
+        doc['photo_retention'] = {'keep_days': 12}
+        doc['mission'] = {'segment_window_pct': 75}
+        self.path.write_text(json.dumps(doc))
+        settings = load_service(SimpleNamespace(config=self.path, device=None, data=None, token_file=None,
+                                                host=None, port=None, runtime=None, sitl_port=None))
+        self.assertEqual(settings.photo_retention, dict(keep_days=12, low_space_pct=10, sweep_interval_s=3600))
+        self.assertEqual(settings.mission['segment_window_pct'], 75)
+        for group, key, value in [('photo_retention', 'keep_days', 0), ('photo_retention', 'low_space_pct', 101),
+                                  ('photo_retention', 'sweep_interval_s', False), ('mission', 'segment_window_pct', 0)]:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                validate_config(effective_config({**doc, group: {key: value}}))
+        for key in ('position_max_age_s', 'attitude_max_age_s', 'gps_max_age_s'):
+            doc['flight']['timing'] = {key: -1}
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                validate_config(effective_config(doc))
+
+    def test_shutter_retry_config(self):
+        from pcb.config_model import load_profile, shutter_retry_options
+        example = load_profile(Path(__file__).with_name('c12-agent.example.json'), agent=True)
+        self.assertEqual(shutter_retry_options({}), example['shutter_retry'])
+        for bad in (None, {'max_retries': True}, {'interval_s': 0}, {'window_s': float('nan')}, {'typo': 3}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'shutter_retry'):
+                shutter_retry_options({'shutter_retry': bad})
+
     def test_sparse_and_complete_configs_have_identical_effective_values(self):
         sparse = json.loads(self.path.read_text())
         complete = effective_config(sparse)
