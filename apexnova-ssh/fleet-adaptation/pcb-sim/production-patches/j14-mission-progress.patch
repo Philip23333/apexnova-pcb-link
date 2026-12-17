@@ -1,0 +1,11 @@
+--- a/j14_service.py
++++ b/j14_service.py
+@@ -255,3 +255,8 @@
++        if (pending and pending['request']['command'] == 'vkfly-mission'
++                and rec.get('check_status') == 'VALID' and rec.get('result') == 5
++                and pending['end_ns'] - BIT_NS <= rec['rx_monotonic_ns'] <= pending['deadline']
++                and matches_reply(dict(rec, result=0), pending['request'])):
++            pending['ack'] = rec
+         if (pending and rec.get('msg') == 'COMMAND_ACK'
+                 and rec.get('command') == (pending['request'].get('motor_command', 209) if pending['request']['command'] == 'motor-test' else 512)
+                 and rec.get('target_system', 0) in (0, 255)

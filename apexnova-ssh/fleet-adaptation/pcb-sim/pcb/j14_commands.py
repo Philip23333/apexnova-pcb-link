@@ -21,6 +21,8 @@ def validate_mission(request):
         bounds['heading_deg'] = (0, 359.99)
     if op == 'point':
         bounds.update(lat=(-89.99, 89.99), lon=(-180, 180), speed=(.01, 8))
+        if 'heading_deg' in request:
+            bounds['heading_deg'] = (0, 359.99)
     if set(request) != {'command', 'operation'} | bounds.keys():
         raise ValueError('VKFly 任务字段不匹配')
     for key, (low, high) in bounds.items():
@@ -55,7 +57,7 @@ def command_frame(request, sequence):
         op = request['operation']
         cmd = MISSION_IDS[op]
         if op == 'point':
-            payload = struct.pack('<4fiifH5B', request['speed'], 0, math.nan, 0,
+            payload = struct.pack('<4fiifH5B', request['speed'], 0, math.nan, request.get('heading_deg', 0),
                                   round(request['lat'] * 1e7), round(request['lon'] * 1e7),
                                   request['height'], cmd, 1, 1, 6, 0, 0)
             message_id, extra = 75, 158

@@ -63,6 +63,7 @@ FIELD_DEFINITIONS = [
     ('logging.upload_retry_max_s', '日志重试最大等待', 's', 0.01, 3600, False),
     ('flight.timing.heartbeat_period_s', '飞控心跳发送间隔', 's', 0.001, 3600, False),
     ('flight.timing.message_max_age_s', '通用遥测新鲜度', 's', 0.001, 3600, False),
+    ('flight.timing.sys_status_max_age_s', '飞控系统状态新鲜度', 's', 0.001, 3600, False),
     ('flight.timing.position_max_age_s', '位置遥测新鲜度', 's', 0.001, 3600, False),
     ('flight.timing.gps_max_age_s', 'GPS 遥测新鲜度', 's', 0.001, 3600, False),
     ('flight.timing.attitude_max_age_s', '飞控姿态新鲜度', 's', 0.001, 3600, False),
@@ -197,7 +198,7 @@ def field_active(key, doc, version):
 
 def exclusive_bounds(key, integer):
     lower = (key.startswith('arrival.') and not integer
-             or key.endswith(('_wait_s', 'request_timeout_s')))
+             or key.endswith(('_wait_s', 'request_timeout_s', '.point_retry_height_tolerance_m')))
     return lower, key.endswith('north_offset_deg')
 
 
@@ -299,6 +300,17 @@ def validate_config(doc, version='current'):
             validate_number(key, at(doc, key), low, high, integer, default)
     if version == 'legacy':
         return
+    recovery = doc['flight'].get('ack_recovery')
+    if not isinstance(recovery, dict):
+        raise ValueError('flight.ack_recovery 须为 JSON 对象')
+    validate_number('flight.ack_recovery.point_retry_height_tolerance_m',
+                    recovery.get('point_retry_height_tolerance_m'), 0, 50, False, .5)
+    for operation in ('arm', 'takeoff', 'point', 'rtl'):
+        key = operation + '_retries'
+        validate_number('flight.ack_recovery.' + key, recovery.get(key), 0, 10 if operation == 'rtl' else 1, True, 0)
+    for key in ('arm_observe_s', 'takeoff_observe_s', 'point_observe_s', 'rtl_retry_interval_s', 'ground_confirm_s',
+                'position_max_age_s', 'other_max_age_s'):
+        validate_number('flight.ack_recovery.' + key, recovery.get(key), .1, 60, False, 1)
     validate_arrival(doc['arrival'])
     if doc['gimbal']['mode'] == 'real':
         c12 = doc['gimbal']['c12']
@@ -328,4 +340,5 @@ def validate_config(doc, version='current'):
 _PACKAGE_DEFAULTS = defaults()
 PHOTO_CHUNK_KIB = _PACKAGE_DEFAULTS['service']['photo_chunk_kib']
 LOG_DEFAULTS = _PACKAGE_DEFAULTS['logging']
+ACK_RECOVERY_DEFAULTS = _PACKAGE_DEFAULTS['flight']['ack_recovery']
 FIELDS = [(*definition, at(_PACKAGE_DEFAULTS, definition[0])) for definition in FIELD_DEFINITIONS]

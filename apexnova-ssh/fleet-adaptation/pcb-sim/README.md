@@ -73,3 +73,7 @@ J14 归档使用 `watch` 被动订阅。`production-patches/j14_service.py.patch
 日志保存在 `/var/log/pcb-j14-debug/`。JSONL 包含 GPIO UART 已还原的 RX 字节、驱动成功发送的 TX 字节、ACK 判定、最终匹配和超时。RX 在 MAVLink 解析前记录，包含 CRC 错误和未组成完整 MAVLink 帧的字节。原始字节使用 `raw_b64`，`time_ns` 是系统时间，`monotonic_ns` 是 RX 块首字节或 TX 发送结束的单调时钟。TX 物理回读确认结果见匹配或超时事件。独立有界队列满时丢弃调试记录并记数。单文件最多 16 MiB，同目录调试文件总长最多 512 MiB，写入前删除最旧文件。关闭时写完已入队数据，已有文件保留在板端。正常日志的采样、缓存与上传继续使用原流程。
 
 首次安装时，先把生产 `j14_service.py` 复制到临时目录，按 `production-patches/j14-debug-manifest.json` 核对前置 SHA-256。以该目录为工作目录应用 `production-patches/j14-debug.patch`，再核对产物 SHA-256。将产物及 `pcb_board/j14_debug.py` 安装到 `/usr/local/lib/j14-gpio/`，将 `production-patches/j14-debug.conf` 安装到 `/etc/systemd/system/j14-gpio.service.d/j14-debug.conf`，将 `production-patches/pcb-j14-debug.json` 作为默认配置安装到 `/etc/pcb-j14-debug.json`。执行一次 `systemctl daemon-reload` 和 `systemctl restart j14-gpio.service`。后续开关仅更新配置文件。
+
+### VKFly 指令 ACK 容错
+
+指点缺 ACK 时，飞控目标遥测匹配可确认已接受目标。实际到点由位置遥测确认。目标无法确认时，PCB 依据新鲜遥测核对飞行高度和可指点状态，符合条件才补发同一航点。解锁、起飞、指点和 RTL 的配置见[三端配置指南](../../../docs/02_三端配置指南.md#vkfly-实飞-ack-容错与会话核验)。在已应用 `j14_service.py.patch` 和 `j14-debug.patch` 的 J14 服务上继续应用 `production-patches/j14-mission-progress.patch`，使 `IN_PROGRESS` 随命令等待结果返回 PCB。生产基线哈希见原 `j14-manifest.json`。

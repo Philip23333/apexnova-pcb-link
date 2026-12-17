@@ -1,4 +1,5 @@
 """Offline NJ535S mission path. No hardware or network."""
+import struct
 import time
 from collections import deque
 from unittest import TestCase
@@ -16,6 +17,8 @@ class FakeLink:
 
     def __init__(self):
         self.sent = []
+        self.drop_ack = set()
+        self.drop_first = set()
         self.point_modes = (18,)
         self.pending_modes = deque()
 
@@ -32,7 +35,7 @@ class FakeLink:
                                                 vx=0, vy=0, vz=0, time_boot_ms=time.monotonic_ns() // 1000000))
         if self.mode == 19:
             self.mode, self.armed, self.height = 11, False, 0
-        return dict(connected=True, messages=messages)
+        return dict(connected=True, rx_mode='sampling', messages=messages)
 
     def mission_command(self, request):
         op = request['operation']
@@ -40,11 +43,16 @@ class FakeLink:
         with patch.dict('sys.modules', {'j14_telemetry_rx': SimpleNamespace(mav_crc=lambda *_: 123)}):
             frame = command_frame(request, 1)
         assert frame[7] == (75 if op == 'point' else 76)
+        if op in self.drop_first:
+            self.drop_first.remove(op)
+            return dict(ok=False, tx_check={'complete': True})
         if not self.reject:
             if op == 'arm': self.armed, self.mode = True, 10
             if op == 'takeoff': self.height, self.reason, self.mode = 3000, 9, 11
             if op == 'point': self.pending_modes.extend(self.point_modes)
-            if op == 'land': self.mode = 19
+            if op in ('land', 'rtl'): self.mode = 19
+        if op in self.drop_ack:
+            return dict(ok=False, tx_check={'complete': True})
         return dict(ok=not self.reject, wire_request_confirmed=True, sys=1, comp=1, msg='COMMAND_ACK',
                     command=MISSION_IDS[op], result=2 if self.reject else 0)
 
@@ -54,6 +62,127 @@ class TestVKFly(TestCase):
         self.link = FakeLink()
         self.flight = VKFlyFlight(self.link, defaults()['flight']['timing'])
         self.point = dict(lat=22, lon=108, height_m=3)
+
+    def test_point_encodes_configured_heading_in_command_int(self):
+        self.link.mode, self.link.armed = 18, True
+        with patch.object(self.link, 'mission_command', wraps=self.link.mission_command) as send:
+            self.flight.reposition(dict(self.point, aircraft_heading_deg=326), 2)
+        request = send.call_args.args[0]
+        with patch.dict('sys.modules', {'j14_telemetry_rx': SimpleNamespace(mav_crc=lambda *_: 123)}):
+            frame = command_frame(request, 1)
+            self.assertEqual(frame[7], 75)
+            self.assertEqual(struct.unpack_from('<f', frame, 22)[0], 326)
+            del request['heading_deg']
+            self.assertEqual(struct.unpack_from('<f', command_frame(request, 1), 22)[0], 0)
+
+    def test_sys_status_age_and_fault_checks(self):
+        status = self.flight.snapshot['messages']['SYS_STATUS']['data']
+        now = time.monotonic_ns()
+        with patch('pcb.vkfly_state.time.monotonic_ns', return_value=now):
+            status['rx_monotonic_ns'] = now - 2_017_000_000
+            self.flight.check_navigation()
+            for code in ('errors_count1', 'errors_count2'):
+                status[code] = 1
+                with self.assertRaisesRegex(RuntimeError, '系统状态'):
+                    self.flight.check_navigation()
+                status[code] = 0
+            status['rx_monotonic_ns'] = now - 3_001_000_000
+            with self.assertRaisesRegex(RuntimeError, '系统状态'):
+                self.flight.check_navigation()
+            self.flight.timing['sys_status_max_age_s'] = 2
+            status['rx_monotonic_ns'] = now - 2_017_000_000
+            with self.assertRaisesRegex(RuntimeError, '系统状态'):
+                self.flight.check_navigation()
+
+    def test_recovery_telemetry_uses_configured_age_and_send_time(self):
+        now = time.monotonic_ns()
+        self.flight.sent_ns = now - 4_000_000_000
+        self.flight.snapshot.update(connected=False)
+        messages = self.flight.snapshot['messages']
+        with patch('pcb.vkfly_state.time.monotonic_ns', return_value=now):
+            for name, age in (('HEARTBEAT', 3500), ('GPS_INPUT', 3500), ('GLOBAL_POSITION_INT', 1500)):
+                messages[name]['data']['rx_monotonic_ns'] = now - age * 1_000_000
+                messages[name]['fresh'] = False
+            self.assertIsNone(self.flight.position())
+            with self.flight._recovery_telemetry_limits():
+                self.assertEqual(self.flight._arm_evidence()[0], 'unchanged')
+                messages['GLOBAL_POSITION_INT']['data']['rx_monotonic_ns'] = now - 2_001_000_000
+                self.assertIsNone(self.flight._position_after())
+                self.flight.sent_ns = now - 3_000_000_000
+                self.assertIsNone(self.flight._after('HEARTBEAT'))
+            self.assertIsNone(self.flight.heartbeat())
+
+    def recovery_timing(self):
+        self.flight.recovery = dict(self.flight.recovery, arm_observe_s=.25, takeoff_observe_s=.25,
+                                    finish_mode_wait_s=.25, rtl_retry_interval_s=.01)
+        self.flight.timing = dict(self.flight.timing, finish_mode_wait_s=.25)
+
+    def test_missing_arm_and_takeoff_ack_uses_telemetry(self):
+        self.link.drop_ack = {'arm', 'takeoff'}
+        self.recovery_timing()
+        self.flight.takeoff(3)
+        self.assertEqual(self.link.sent, ['arm', 'takeoff'])
+
+    def test_unchanged_armed_ground_state_allows_one_takeoff_retry(self):
+        self.link.drop_first = {'takeoff'}
+        self.recovery_timing()
+        self.flight.takeoff(3)
+        self.assertEqual(self.link.sent, ['arm', 'takeoff', 'takeoff'])
+
+    def test_unchanged_locked_ground_state_allows_one_arm_retry(self):
+        self.link.drop_first = {'arm'}
+        self.recovery_timing()
+        self.flight.takeoff(3)
+        self.assertEqual(self.link.sent, ['arm', 'arm', 'takeoff'])
+
+    def test_missing_arm_ack_and_telemetry_never_retries(self):
+        self.recovery_timing()
+        send = self.link.mission_command
+        def lose_link(request):
+            result = send(request)
+            self.link.snapshot = lambda: {'connected': False, 'messages': {}}
+            return result
+        self.link.drop_ack = {'arm'}
+        self.link.mission_command = lose_link
+        with self.assertRaisesRegex(RuntimeError, '遥测判定 unknown'):
+            self.flight.takeoff(3)
+        self.assertEqual(self.link.sent, ['arm'])
+
+    def test_missing_point_ack_retries_at_stable_height_without_target_feedback(self):
+        self.flight.first_point = True
+        self.link.mode, self.link.armed, self.link.height, self.link.reason = 11, True, 3000, 9
+        self.flight.recovery = dict(self.flight.recovery, point_observe_s=.25)
+        self.link.drop_first = {'point'}
+        self.flight.reposition(dict(self.point, lat=22.0001, height_m=4), 1)
+        self.assertEqual(self.link.sent, ['point', 'point'])
+
+    def test_missing_point_ack_will_not_retry_after_leaving_height_or_pointing_mode(self):
+        self.flight.recovery = dict(self.flight.recovery, point_observe_s=.25)
+        original_send = self.link.mission_command
+        for mode, height in ((18, 2000), (4, 3000), (18, 0)):
+            with self.subTest(mode=mode, height=height):
+                self.flight.next_send = 0
+                self.link.sent.clear()
+                self.link.mode, self.link.armed, self.link.height = 18, True, 3000
+                self.link.drop_first = {'point'}
+
+                def drop_and_change(request):
+                    result = original_send(request)
+                    self.link.mode, self.link.height = mode, height
+                    return result
+
+                self.link.mission_command = drop_and_change
+                with self.assertRaisesRegex(RuntimeError, '遥测判定 unknown'):
+                    self.flight.reposition(self.point, 1)
+                self.assertEqual(self.link.sent, ['point'])
+
+    def test_rtl_retries_without_guided_mode_and_observes_landing(self):
+        self.link.mode, self.link.armed, self.link.height = 4, True, 3000
+        self.link.drop_first = {'rtl'}
+        self.link.drop_ack = {'rtl'}
+        self.recovery_timing()
+        self.assertEqual(self.flight.abort(), 'LAND_LANDED')
+        self.assertEqual(self.link.sent, ['rtl', 'rtl'])
 
     def test_distance_preflight(self):
         flight = dict(points=[dict(height_ref='HOME_RELATIVE')], finish='RTL')

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,6 +41,8 @@ class Registry:
         self.runs = {}
         self.notify = None
         self.active = None
+        self.flight_inhibit = root / 'flight-inhibit.json'
+        self.ground_evidence = None
         root.mkdir(parents=True, exist_ok=True)
         interrupted = []
         for path in root.glob('*/run.json'):
@@ -49,13 +52,51 @@ class Registry:
             if run['status'] not in TERMINAL:
                 interrupted.append(run_id)
         if interrupted:
+            if self.settings.flight['mode'] == 'real':
+                self.inhibit_flight(interrupted[0])
             self.active = interrupted[0]
             threading.Thread(target=self.recover, args=(interrupted,), daemon=True).start()
+
+    def inhibit_flight(self, run_id):
+        temporary = self.flight_inhibit.with_suffix('.tmp')
+        temporary.write_text(json.dumps({'run_id': run_id}), encoding='utf-8')
+        temporary.replace(self.flight_inhibit)
+        self.ground_evidence = None
+
+    def flight_status(self):
+        with self.lock:
+            inhibited = self.flight_inhibit.exists()
+            if self.active or not self.telemetry or self.settings.flight['mode'] != 'real':
+                self.ground_evidence = None
+                return inhibited, False
+            from .vkfly_state import VKFlyState
+            state = VKFlyState(self.telemetry, self.settings.flight['timing'])
+            if not state.ground_locked():
+                self.ground_evidence = None
+                return inhibited, False
+            now = time.monotonic()
+            stamp = min(state.heartbeat()['rx_monotonic_ns'],
+                        state.message('GLOBAL_POSITION_INT', self.settings.flight['timing']['position_max_age_s'])['rx_monotonic_ns'])
+            first, previous = self.ground_evidence or (stamp, stamp)
+            if stamp < previous or stamp - previous > 4e9:
+                first = stamp
+            self.ground_evidence = (first, stamp)
+            stable = (stamp - first >= self.settings.flight['ack_recovery']['ground_confirm_s'] * 1e9
+                      and 0 <= now - stamp / 1e9 <= 2)
+            if stable and inhibited:
+                self.flight_inhibit.unlink()
+                inhibited = False
+            return inhibited, stable
+
+    def refresh_flight_inhibit(self):
+        return self.flight_inhibit.exists() and self.flight_status()[0]
 
     def flight_command(self, request):
         with self.lock:
             if self.active:
                 raise Conflict('PCB 任务执行期间无法下发观测页指令')
+            if self.refresh_flight_inhibit():
+                raise Conflict('飞控收尾状态待核验，设备禁止执行指令')
             if self.telemetry is None:
                 raise Unavailable('J14 飞控通道未启用')
             if self.journal:
@@ -86,6 +127,8 @@ class Registry:
     def event(self, run_id, kind, **details):
         with self.lock:
             run = self.runs[run_id]
+            if kind == 'FINISH_FAILED' and details.get('flight_result') == 'RECOVERY_UNCONFIRMED':
+                self.inhibit_flight(run_id)
             events = run['events']
             related = details.pop('related_records', None)
             events.append(dict(id=len(events) + 1, type=kind, at=datetime.now(timezone.utc).isoformat(), **details))
@@ -112,6 +155,8 @@ class Registry:
                 return existing
             if self.active:
                 raise Conflict('该设备正在执行 PCB 任务')
+            if self.refresh_flight_inhibit():
+                raise Conflict('飞控收尾状态待核验，设备禁止执行新任务')
             if pack.get('kind') == motor_photo_test.KIND:
                 if self.journal is None or self.telemetry is None:
                     raise Unavailable('电机拍照测试要求日志与 J14 通道')
@@ -132,6 +177,7 @@ class Registry:
                 (directory / 'run.tmp').unlink(missing_ok=True)
                 directory.rmdir()
                 raise
+            self.ground_evidence = None
             self.active = run_id
 
             def execute():
@@ -263,10 +309,10 @@ def build_registry(settings, journal=None):
             except (OSError, RuntimeError) as error:
                 raise Unavailable(f'C12 板端未就绪：{error}') from error
 
-    def open_flight(run_id=None):
+    def open_flight(run_id=None, event=None):
         if settings.flight['mode'] == 'real':
             from .vkfly_flight import VKFlyFlight
-            return VKFlyFlight(telemetry, settings.flight['timing'])
+            return VKFlyFlight(telemetry, settings.flight['timing'], settings.flight['ack_recovery'], event)
         if settings.flight['mode'] != 'simulation':
             raise Unavailable('真实飞行任务通道已锁定')
         from .flight import Flight
@@ -279,7 +325,7 @@ def build_registry(settings, journal=None):
     def create_mission(context):
         real = settings.gimbal['mode'] == 'real'
         deps = MissionDeps(arrival=settings.arrival,
-                           open_flight=lambda: open_flight(context.pack['run_id']),
+                           open_flight=lambda: open_flight(context.pack['run_id'], context.event),
                            cameras=cameras,
                            pose_wait_s=settings.gimbal['c12']['pose_wait_s'] if real else settings.gimbal['pose_wait_s'],
                            timings=settings.mission)

@@ -52,6 +52,12 @@ class J14Telemetry:
                 result = json.loads(data)
                 if not isinstance(result, dict) or type(result.get('ok')) is not bool:
                     raise ValueError('J14 指令回包无效')
+                if request['command'] == 'vkfly-mission' and not result['ok']:
+                    progress = result.get('ack')
+                    if isinstance(progress, dict) and progress.get('result') == 5:
+                        from .j14_commands import matches_reply
+                        if matches_reply(dict(progress, result=0), request):
+                            result['delivery'] = 'in_progress'
                 return dict(result, command_name=request['command'],
                             checked_at=datetime.now(timezone.utc).isoformat())
             except OSError as error:

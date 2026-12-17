@@ -137,8 +137,12 @@ class PrimeBusiness:
         action = body['action']
         reply = dict(request_id=body['request_id'], status=200)
         if action == 'pcb.device.query':
+            flight_info = {}
+            if hasattr(self.registry, 'flight_status'):
+                inhibited, ground = self.registry.flight_status()
+                flight_info.update(flight_inhibited=inhibited, ground_confirmed=ground)
             return dict(reply, action='pcb.device.info', mode=self.mode, active=self.registry.active,
-                        home=self.registry.vehicle.get('home'))
+                        home=self.registry.vehicle.get('home'), **flight_info)
         reply['action'] = 'pcb.run.ack' if action == 'pcb.run.submit' else 'pcb.run.snapshot'
         try:
             run_id = body['run_id']

@@ -366,10 +366,15 @@ class Mission:
                 if getattr(flight, 'log', None) is not None:
                     flight.log.action_id = str(uuid5(UUID(self.pack['run_id']),
                                                     json.dumps({'point': point['id']}, sort_keys=True)))
-                flight.reposition(point, next_speed)
+                heading_fields = {}
+                if getattr(flight, 'heading_in_reposition', False):
+                    heading = self.singles.get(point['id'], {}).get('aircraft_heading_deg')
+                    if heading is not None:
+                        heading_fields['aircraft_heading_deg'] = heading
+                flight.reposition(dict(point, **heading_fields) if heading_fields else point, next_speed)
                 budget['attempts'] += 1
-                sent, ack, stable, stationary = time.monotonic(), None, None, None
-                self.event('REPOSITION', point=point['id'], attempt=budget['attempts'], speed_mps=next_speed)
+                sent, ack, stable, stationary = time.monotonic(), (0 if getattr(flight, 'point_recovered', False) else None), None, None
+                self.event('REPOSITION', point=point['id'], attempt=budget['attempts'], speed_mps=next_speed, **heading_fields)
                 continue
             result = flight.acks.pop(REPOSITION_COMMAND, None)
             if result is not None:
@@ -411,6 +416,7 @@ class Mission:
         deadline = time.monotonic() + self.pose_wait_s
         context = {'point': point['id']}
         heading = target.get('aircraft_heading_deg')
+        heading_in_reposition = getattr(self.flight, 'heading_in_reposition', False)
         heading_sent = False
         heading_stable_since = None
         last_sample = None
@@ -426,9 +432,10 @@ class Mission:
             if not (self.arrival.within_inner(horizontal, vertical) and self.arrival.stopped(position)):
                 budget = self.target(point, None, budget)
                 heading_sent = False
+                last_sample = last_sample_at = None
                 heading_stable_since = None
                 continue
-            if heading is not None and not heading_sent:
+            if heading is not None and not heading_in_reposition and not heading_sent:
                 previous = self.flight.attitude()
                 last_sample = previous.get('sample') if previous else None
                 last_sample_at = None
@@ -522,11 +529,16 @@ class Mission:
         except Exception as error:
             result = self.flight.mode() if self.flight else None
             self.event('FAILURE', reason=str(error), mode=result)
-            if owns_flight and self.flight.mode() in ('GUIDED', 'GUIDE') and self.flight.armed() and not getattr(self.flight, 'command_uncertain', False):
+            abort = getattr(self.flight, 'abort', None)
+            if owns_flight and (abort or (self.flight.mode() in ('GUIDED', 'GUIDE') and self.flight.armed()
+                                        and not getattr(self.flight, 'command_uncertain', False))):
                 try:
-                    result = self.flight.finish(flight_config.get('failure_finish', 'RTL'))
+                    if abort:
+                        self.event('FINISHING', action='RTL', recovery=True)
+                    result = abort() if abort else self.flight.finish(flight_config.get('failure_finish', 'RTL'))
                 except Exception as finish_error:
-                    self.event('FINISH_FAILED', reason=str(finish_error))
+                    result = 'RECOVERY_UNCONFIRMED' if abort else result
+                    self.event('FINISH_FAILED', reason=str(finish_error), flight_result=result)
             if self.confirmed:
                 self.fetch_photos()
             self.event('FAILED', reason=str(error), flight_result=result)

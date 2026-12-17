@@ -25,13 +25,16 @@ class VKFlyState:
             time.sleep(timeout)
         self.snapshot = self.telemetry.snapshot()
 
-    def message(self, name, limit=2):
-        if self.snapshot.get('connected') is not True:
+    def message(self, name, limit=2, *, recovery=False):
+        if recovery:
+            if self.snapshot.get('rx_mode') != 'sampling':
+                return None
+        elif self.snapshot.get('connected') is not True:
             return None
         msg = self.snapshot['messages'].get(name, {})
         data = msg.get('data', {})
         tick = data.get('rx_monotonic_ns')
-        if (not msg.get('fresh') or data.get('check_status') != 'VALID'
+        if ((not recovery and not msg.get('fresh')) or data.get('check_status') != 'VALID'
                 or (data.get('sys'), data.get('comp')) != (1, 1)
                 or type(tick) is not int or not 0 <= time.monotonic_ns() - tick <= limit * 1e9):
             return None
@@ -70,7 +73,7 @@ class VKFlyState:
                     'sample': a['rx_monotonic_ns']}
 
     def check_navigation(self):
-        status = self.message('SYS_STATUS')
+        status = self.message('SYS_STATUS', self.timing['sys_status_max_age_s'])
         if not status or status.get('errors_count1') != 0 or status.get('errors_count2') != 0:
             raise RuntimeError('VKFly 系统状态过期或存在故障码')
         if not self.position() or not self.attitude():
@@ -82,3 +85,12 @@ class VKFlyState:
         if self.mode() not in ('STANDBY', 'LOITER', 'POSHOLD'):
             raise RuntimeError('VKFly 当前模式不支持任务准备')
         self.check_navigation()
+
+    def on_ground(self):
+        p = self.position()
+        return bool(p and abs(p['height_m']) <= .5 and p['vertical_speed'] < .5 and p['horizontal_speed'] < .5)
+
+    def ground_locked(self):
+        p = self.position()
+        return bool(self.armed() is False and p and abs(p['height_m']) <= .5
+                    and p['vertical_speed'] <= .2 and p['horizontal_speed'] <= .3)
