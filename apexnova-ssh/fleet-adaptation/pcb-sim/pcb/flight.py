@@ -117,7 +117,8 @@ class Flight:
 
     def attitude(self):
         attitude = self.message('ATTITUDE', self.timing['attitude_max_age_s'])
-        return dict(roll=attitude.roll, pitch=attitude.pitch, yaw=attitude.yaw) if attitude else None
+        return dict(roll=attitude.roll, pitch=attitude.pitch, yaw=attitude.yaw,
+                    yaw_rate=attitude.yawspeed, sample=attitude.time_boot_ms) if attitude else None
 
     def heartbeat(self):
         return self.message('HEARTBEAT', self.heartbeat_max_age)
@@ -137,6 +138,9 @@ class Flight:
     def send(self, command, *params):
         self.acks.pop(command, None)
         self.link.mav.command_long_send(self.system, TARGET_COMPONENT, command, 0, *params, *([0] * (7 - len(params))))
+
+    def set_photo_heading(self, heading):
+        self.require(115, heading, 0, 0, 0)
 
     def require(self, command, *params):
         self.send(command, *params)

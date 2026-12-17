@@ -192,7 +192,8 @@ function commandReadiness() {
   const elapsed = (performance.now() - state.telemetryReceivedAt) / 1000;
   const connected = Boolean(payload?.connected && heartbeat?.fresh &&
     heartbeat.age_s + elapsed <= payload.max_age_s);
-  return {connected, motor: connected && payload.values?.armed === false && !state.commandPending};
+  const motorSafe = connected && payload.values?.armed === false;
+  return {connected, motorSafe, motor: motorSafe && !state.commandPending};
 }
 
 function renderCommandAvailability() {
@@ -201,6 +202,7 @@ function renderCommandAvailability() {
     item.disabled = !ready.connected || state.commandPending;
   });
   $('motor-test').disabled = !ready.motor;
+  $('motor-test-sequence').disabled = !ready.motor;
   $('motor-number').disabled = state.commandPending;
   $('motor-command').disabled = state.commandPending;
   $('motor-availability').textContent = state.commandPending ? '指令执行中' :
@@ -208,6 +210,57 @@ function renderCommandAvailability() {
   $('motor-confirm-send').disabled = !ready.motor || !$('motor-confirm-ready').checked ||
     state.motorRequest?.profile !== state.profile;
   $('motor-confirm-state').textContent = ready.motor ? '执行前将再次检查飞控状态' : $('motor-availability').textContent;
+}
+
+function postFlightCommand(request) {
+  return api('flight-command', {}, {
+    method: 'POST', headers: {'Content-Type': 'application/json', 'X-PCB-Dashboard': state.csrf},
+    body: JSON.stringify(request),
+  });
+}
+
+async function sendMotorSequence() {
+  if (!commandReadiness().motor) return;
+  const generation = state.generation;
+  const status = $('flight-command-status');
+  const detail = $('flight-command-detail');
+  const results = [];
+  let motor = 1;
+  state.commandPending = true;
+  renderCommandAvailability();
+  status.dataset.error = 'false';
+  detail.hidden = true;
+  try {
+    for (; motor <= 4; motor++) {
+      if (motor > 1) {
+        // Let the one-second test and J14 command cooldown finish before the next request.
+        await new Promise((resolve) => setTimeout(resolve, 2200));
+        if (generation !== state.generation) return;
+        await loadTelemetry(generation);
+        if (generation !== state.generation) return;
+      }
+      if (!commandReadiness().motorSafe) throw new Error('需要新鲜心跳且飞控未解锁');
+      status.textContent = '依次自检 · 等待电机 ' + motor + '/4 回执';
+      const result = await postFlightCommand({command: 'motor-test', motor, motor_command: 209, confirmed: true});
+      if (generation !== state.generation) return;
+      results.push({motor, result});
+      $('flight-command-result').textContent = JSON.stringify(results, null, 2);
+      detail.hidden = false;
+      if (result.ok !== true || result.msg !== 'COMMAND_ACK' || result.result !== 0) {
+        throw new Error(result.error || ('飞控未接受指令（ACK ' + (result.result ?? '缺失') + '）'));
+      }
+    }
+    status.textContent = '依次自检 · 电机 1–4 的指令均获飞控接受';
+  } catch (error) {
+    if (generation === state.generation) {
+      status.textContent = '依次自检已停止 · 电机 ' + motor + ' · ' + error.message;
+      status.dataset.error = 'true';
+    }
+  } finally {
+    state.commandPending = false;
+    renderCommandAvailability();
+    refreshTelemetry();
+  }
 }
 
 async function sendFlightCommand(request) {
@@ -219,10 +272,7 @@ async function sendFlightCommand(request) {
   $('flight-command-status').dataset.error = 'false';
   $('flight-command-detail').hidden = true;
   try {
-    const result = await api('flight-command', {}, {
-      method: 'POST', headers: {'Content-Type': 'application/json', 'X-PCB-Dashboard': state.csrf},
-      body: JSON.stringify(request),
-    });
+    const result = await postFlightCommand(request);
     if (generation !== state.generation) return;
     const ackResults = {0: '飞控已接受', 1: '暂时拒绝', 2: '拒绝', 3: '不支持', 4: '失败', 5: '执行中', 6: '已取消'};
     const errors = {
@@ -265,26 +315,30 @@ $('motor-number').replaceChildren(...Array.from({length: 4}, (_, index) =>
 $('motor-command').addEventListener('change', () => {
   $('motor-parameters').textContent = '单电机 · ' + motorParameters(Number($('motor-command').value));
 });
-$('motor-test').addEventListener('click', () => {
+function confirmMotorTest(sequence) {
   if (!commandReadiness().motor) return;
-  state.motorRequest = {profile: state.profile, motor: Number($('motor-number').value),
-    motor_command: Number($('motor-command').value)};
-  $('motor-confirm-summary').textContent = '向 NJ535S 电机 ' + state.motorRequest.motor +
-    ' 下发指令 ' + state.motorRequest.motor_command + '，' + motorParameters(state.motorRequest.motor_command) + '。';
+  const motor = Number($('motor-number').value);
+  const motorCommand = sequence ? 209 : Number($('motor-command').value);
+  state.motorRequest = {profile: state.profile, motor, motor_command: motorCommand, sequence};
+  $('motor-confirm-summary').textContent = sequence
+    ? '按 1 → 2 → 3 → 4 的顺序逐个下发指令 209。每个电机 0% 油门、1 秒。遇到拒绝或超时会停止。'
+    : '向 NJ535S 电机 ' + motor + ' 下发指令 ' + motorCommand + '，' + motorParameters(motorCommand) + '。';
   $('motor-confirm-ready').checked = false;
   renderCommandAvailability();
   $('motor-confirm').showModal();
-});
+}
+$('motor-test').addEventListener('click', () => confirmMotorTest(false));
+$('motor-test-sequence').addEventListener('click', () => confirmMotorTest(true));
 $('motor-confirm-ready').addEventListener('change', renderCommandAvailability);
 $('motor-confirm-cancel').addEventListener('click', () => $('motor-confirm').close());
 $('motor-confirm').addEventListener('close', () => { state.motorRequest = null; });
 $('motor-confirm-send').addEventListener('click', () => {
   if (!commandReadiness().motor || !$('motor-confirm-ready').checked ||
       state.motorRequest?.profile !== state.profile) return;
-  const request = {command: 'motor-test', motor: state.motorRequest.motor,
-    motor_command: state.motorRequest.motor_command, confirmed: true};
+  const {motor, motor_command, sequence} = state.motorRequest;
   $('motor-confirm').close();
-  sendFlightCommand(request);
+  if (sequence) sendMotorSequence();
+  else sendFlightCommand({command: 'motor-test', motor, motor_command, confirmed: true});
 });
 for (const [id, name] of [['flight-health', 'SYS_STATUS'], ['flight-outputs', 'SERVO_OUTPUT_RAW']]) {
   $(id).addEventListener('click', async () => {

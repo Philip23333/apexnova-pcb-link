@@ -7,7 +7,7 @@ QUERIES = {'read-version': (53006, 'VK_COMP_VERSION'),
 COMMANDS = {'read-system-id', 'motor-test', *QUERIES}
 
 
-MISSION_IDS = {'arm': 400, 'takeoff': 22, 'point': 192, 'rtl': 20, 'land': 21}
+MISSION_IDS = {'arm': 400, 'takeoff': 22, 'point': 192, 'heading': 44070, 'rtl': 20, 'land': 21}
 
 
 def validate_mission(request):
@@ -17,6 +17,8 @@ def validate_mission(request):
     bounds = {}
     if op in ('point', 'takeoff'):
         bounds['height'] = (2, 50)
+    if op == 'heading':
+        bounds['heading_deg'] = (0, 359.99)
     if op == 'point':
         bounds.update(lat=(-89.99, 89.99), lon=(-180, 180), speed=(.01, 8))
     if set(request) != {'command', 'operation'} | bounds.keys():
@@ -61,6 +63,9 @@ def command_frame(request, sequence):
             params = [0.] * 7
             if op == 'arm':
                 params[0] = 1
+            elif op == 'heading':
+                # VKFly 44070 ignores local position axes set to NaN.
+                params[3:] = [request['heading_deg'], math.nan, math.nan, math.nan]
             elif op == 'takeoff':
                 params[6] = request['height']
             payload = struct.pack('<7fHBBB', *params, cmd, 1, 1, 0)

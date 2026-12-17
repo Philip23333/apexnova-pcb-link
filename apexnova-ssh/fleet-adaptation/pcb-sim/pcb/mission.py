@@ -58,8 +58,10 @@ def validate(pack, device, max_waypoints):
                 raise ValueError('单拍点位无效或重复')
             number(action['yaw_deg'], 0, 360)
             number(action['pitch_deg'], -90, 90)
+            if 'aircraft_heading_deg' in action:
+                number(action['aircraft_heading_deg'], 0, 359.99)
             singles[point] = action
-        elif action['type'] == 'DISTANCE':
+        elif action['type'] in ('DISTANCE', 'TIME'):
             key = (action['from'], action['to'])
             if key not in adjacent or key in segments:
                 raise ValueError('定距航段或姿态引用无效')
@@ -68,10 +70,13 @@ def validate(pack, device, max_waypoints):
                 number(action['pose']['pitch_deg'], -90, 90)
             elif action['pose_from'] != key[0]:
                 raise ValueError('定距航段或姿态引用无效')
-            number(action['interval_m'], .5, 100)
-            length = math.hypot(*offset(*adjacent[key]))
-            if not 0 < length <= 500 or length / action['interval_m'] > 250:
-                raise ValueError('定距航段长度或拍照数量无效')
+            if action['type'] == 'TIME':
+                number(action['interval_s'], 1, 65535)
+            else:
+                number(action['interval_m'], .5, 100)
+                length = math.hypot(*offset(*adjacent[key]))
+                if not 0 < length <= 500 or length / action['interval_m'] > 250:
+                    raise ValueError('定距航段长度或拍照数量无效')
             segments[key] = action
         else:
             raise ValueError('吊舱动作类型无效')
@@ -93,7 +98,9 @@ def errors(point, position):
 
 class Segment:
     def __init__(self, mission, start, end, interval, pose, pose_wait_s=12, capture_wait_s=3,
-                 *, window_pct=100):
+                 *, window_pct=100, timed=False):
+        self.timed = timed
+        self.started = None
         self.window_pct = window_pct
         self.mission, self.start, self.end, self.pose = mission, start, end, pose
         self.pose_wait_s, self.capture_wait_s = pose_wait_s, capture_wait_s
@@ -112,7 +119,7 @@ class Segment:
         if self.body_frame:
             if not getattr(self.mission.camera, 'uses_body_yaw', False) or 'body_yaw_deg' not in self.pose:
                 raise RuntimeError('定距拍照缺少机头相对角或云台能力')
-        else:
+        elif not self.timed:
             flight.require(CONDITION_YAW_COMMAND, heading, 0, 0, 0)
 
         def ready():
@@ -123,6 +130,8 @@ class Segment:
                 return False
             if self.body_frame:
                 return pose.get('feedback') is True
+            if self.timed:
+                return True
             return abs((math.degrees(attitude['yaw']) - heading + 180) % 360 - 180) <= 3
 
         flight.wait(ready, self.pose_wait_s, '航段机头相对云台稳定' if self.body_frame else '航段航向和云台稳定')
@@ -136,20 +145,27 @@ class Segment:
         self.path.append((position, self.travel_m))
 
     def photo_context(self):
-        return dict(from_point=self.start['id'], to_point=self.end['id'], distance_m=self.index * self.interval)
+        field = 'elapsed_s' if self.timed else 'distance_m'
+        return {**self.action, field: self.index * self.interval}
 
     def advance(self, position):
         if not self.enabled:
             return
         self.track(position)
         self.settle()
-        reached = int(self.travel_m / self.interval)
+        progress = self.travel_m
+        if self.timed:
+            now = time.monotonic()
+            if self.started is None:
+                self.started = now
+            progress = now - self.started
+        reached = int(progress / self.interval)
         while self.index < reached:
-            self.mission.event('MISSED', **self.photo_context(), reason='累计里程跨过多个未拍间隔')
+            self.mission.event('MISSED', **self.photo_context(), reason='跨过未拍间隔' if self.timed else '累计里程跨过多个未拍间隔')
             self.index += 1
         if (self.window_pct < 100 and self.index == reached
-                and self.travel_m >= (self.index + self.window_pct / 100) * self.interval):
-            self.mission.event('MISSED', **self.photo_context(), reason='超过定距拍照等待里程')
+                and progress >= (self.index + self.window_pct / 100) * self.interval):
+            self.mission.event('MISSED', **self.photo_context(), reason='超过定时拍照窗口' if self.timed else '超过定距拍照等待里程')
             self.index += 1
             return
         if self.pending is not None:
@@ -394,17 +410,58 @@ class Mission:
         target = self.singles[point['id']]
         deadline = time.monotonic() + self.pose_wait_s
         context = {'point': point['id']}
+        heading = target.get('aircraft_heading_deg')
+        heading_sent = False
+        heading_stable_since = None
+        last_sample = None
+        last_sample_at = None
         while time.monotonic() < deadline:
             self.flight.poll()
             self.flight.guided()
-            pose = self.pose(target, context)
             position = self.sample()
-            if not pose or not pose['stable'] or not position:
+            if not position:
+                heading_stable_since = None
                 continue
             horizontal, vertical = errors(point, position)
             if not (self.arrival.within_inner(horizontal, vertical) and self.arrival.stopped(position)):
                 budget = self.target(point, None, budget)
+                heading_sent = False
+                heading_stable_since = None
                 continue
+            if heading is not None and not heading_sent:
+                previous = self.flight.attitude()
+                last_sample = previous.get('sample') if previous else None
+                last_sample_at = None
+                self.flight.set_photo_heading(heading)
+                self.event('AIRCRAFT_HEADING_SETPOINT', heading_deg=heading, **context)
+                heading_sent = True
+                continue
+            pose = self.pose(target, context)
+            if not pose or not pose['stable']:
+                heading_stable_since = None
+                continue
+            if heading is not None:
+                attitude = self.flight.attitude()
+                rate = attitude.get('yaw_rate') if attitude else None
+                yaw = attitude.get('yaw') if attitude else None
+                if (type(rate) not in (int, float) or not math.isfinite(rate)
+                        or type(yaw) not in (int, float) or not math.isfinite(yaw)
+                        or abs(math.degrees(rate)) > 5
+                        or abs((math.degrees(yaw) - heading + 180) % 360 - 180) > 3):
+                    heading_stable_since = None
+                    continue
+                now = time.monotonic()
+                if last_sample_at is not None and now - last_sample_at >= .5:
+                    heading_stable_since = None
+                sample = attitude.get('sample')
+                if sample is None or sample == last_sample:
+                    continue
+                last_sample = sample
+                last_sample_at = now
+                if heading_stable_since is None:
+                    heading_stable_since = now
+                if now - heading_stable_since < .5:
+                    continue
             pending = self.capture(context, pose)
             confirmation_wait_s = self.camera.confirmation_wait_s
             self.wait_capture(pending, confirmation_wait_s)
@@ -432,10 +489,12 @@ class Mission:
                 segment = None
                 if prior and (action := self.segments.get((prior['id'], point['id']))):
                     pose = action['pose'] if 'pose' in action else self.singles[action['pose_from']]
-                    segment = Segment(self, prior, point, action['interval_m'], pose,
+                    timed = action['type'] == 'TIME'
+                    interval = action['interval_s'] if timed else action['interval_m']
+                    segment = Segment(self, prior, point, interval, pose,
                                       max(self.timings['segment_pose_wait_s'], self.pose_wait_s),
                                       self.camera.confirmation_wait_s,
-                                      window_pct=self.timings['segment_window_pct'])
+                                      window_pct=self.timings['segment_window_pct'], timed=timed)
                 try:
                     if segment:
                         segment.prepare()

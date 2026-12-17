@@ -65,3 +65,11 @@ J14 归档使用 `watch` 被动订阅。`production-patches/j14_service.py.patch
 ## 最小回归
 
 按修改模块选择 [定向用例](../../../docs/07_测试与验收.md)。配置检查使用 `python3 -B -m unittest test_configuration`。生产驱动测试 test_production_driver 需要 PCB_DRIVER_SOURCE 指向补丁后的 app 目录，test_j14_logging 需要 PCB_J14_SOURCE 指向 J14 服务源码。
+
+## J14 调试模式
+
+板端 `/etc/pcb-j14-debug.json` 的 `debug_mode` 接受 JSON 布尔值，默认 `false`。改成 `true` 开启，改回 `false` 关闭。J14 服务每 0.5 秒读取一次配置，建议在同目录写临时文件再原子替换。配置暂时不可读或无效时沿用上次有效值。J14 `status` 返回已生效的 `debug_mode` 和本进程累计的 `debug_dropped`。
+
+日志保存在 `/var/log/pcb-j14-debug/`。JSONL 包含 GPIO UART 已还原的 RX 字节、驱动成功发送的 TX 字节、ACK 判定、最终匹配和超时。RX 在 MAVLink 解析前记录，包含 CRC 错误和未组成完整 MAVLink 帧的字节。原始字节使用 `raw_b64`，`time_ns` 是系统时间，`monotonic_ns` 是 RX 块首字节或 TX 发送结束的单调时钟。TX 物理回读确认结果见匹配或超时事件。独立有界队列满时丢弃调试记录并记数。单文件最多 16 MiB，同目录调试文件总长最多 512 MiB，写入前删除最旧文件。关闭时写完已入队数据，已有文件保留在板端。正常日志的采样、缓存与上传继续使用原流程。
+
+首次安装时，先把生产 `j14_service.py` 复制到临时目录，按 `production-patches/j14-debug-manifest.json` 核对前置 SHA-256。以该目录为工作目录应用 `production-patches/j14-debug.patch`，再核对产物 SHA-256。将产物及 `pcb_board/j14_debug.py` 安装到 `/usr/local/lib/j14-gpio/`，将 `production-patches/j14-debug.conf` 安装到 `/etc/systemd/system/j14-gpio.service.d/j14-debug.conf`，将 `production-patches/pcb-j14-debug.json` 作为默认配置安装到 `/etc/pcb-j14-debug.json`。执行一次 `systemctl daemon-reload` 和 `systemctl restart j14-gpio.service`。后续开关仅更新配置文件。

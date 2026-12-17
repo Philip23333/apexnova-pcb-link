@@ -3,7 +3,7 @@ import math
 import time
 
 MODES = {1: 'STANDBY', 3: 'ATTITUDE', 4: 'POSHOLD', 10: 'TAKEOFF', 11: 'LOITER',
-         12: 'RTL', 18: 'GUIDE', 19: 'LAND', 20: 'FSLAND'}
+         12: 'RTL', 17: 'GUIDE_INIT', 18: 'GUIDE', 19: 'LAND', 20: 'FSLAND'}
 
 
 def vkfly_armed(heartbeat):
@@ -66,7 +66,8 @@ class VKFlyState:
         a = self.message('ATTITUDE', self.timing['attitude_max_age_s'])
         axes = ('roll', 'pitch', 'yaw')
         if a and all(type(a.get(k)) in (float, int) and math.isfinite(a[k]) for k in axes):
-            return {k: a[k] for k in axes}
+            return {**{k: a[k] for k in axes}, 'yaw_rate': a.get('yawspeed'),
+                    'sample': a['rx_monotonic_ns']}
 
     def check_navigation(self):
         status = self.message('SYS_STATUS')

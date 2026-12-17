@@ -34,7 +34,7 @@ class VKFlyFlight(VKFlyState):
         # The J14 service owns the serial connection.
         pass
 
-    def wait(self, predicate, seconds, description):
+    def wait(self, predicate, seconds, description, *, timeout_message=None):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             self.poll()
@@ -43,7 +43,7 @@ class VKFlyFlight(VKFlyState):
             result = predicate()
             if result:
                 return result
-        raise RuntimeError(f'{description}超时')
+        raise RuntimeError(timeout_message() if timeout_message else f'{description}超时')
 
     def guided(self):
         if self.armed() is not True or self.mode() != ('LOITER' if self.first_point else 'GUIDE'):
@@ -95,17 +95,30 @@ class VKFlyFlight(VKFlyState):
         self.wait(airborne, max(self.timing['takeoff_min_wait_s'], height * self.timing['takeoff_seconds_per_m']), '起飞到高')
         self.first_point = True
 
+    def set_photo_heading(self, heading):
+        self._request('heading', self.guided, heading_deg=heading)
+
     def reposition(self, point, speed):
         self._request('point', self.guided, lat=point['lat'], lon=point['lon'],
                       height=point['height_m'], speed=speed)
+        confirmed_at_ns = time.monotonic_ns()
         self.first_point = False
+
         def entered():
-            if self.armed() is not True or self.mode() not in ('GUIDE', 'LOITER'):
+            mode = self.mode()
+            if self.armed() is not True or mode not in ('GUIDE_INIT', 'GUIDE', 'LOITER'):
                 raise RuntimeError('指点期间控制权变化')
-            if self.mode() == 'LOITER' and (self.message('VKFMU_STATUS') or {}).get('loiter_reason') != 9:
+            if mode == 'LOITER' and (self.message('VKFMU_STATUS') or {}).get('loiter_reason') != 9:
                 raise RuntimeError('指点期间进入悬停')
-            return self.mode() == 'GUIDE'
-        self.wait(entered, self.timing['mode_wait_s'], '确认指点模式')
+            # A GUIDE heartbeat cached before command confirmation cannot confirm this point.
+            return mode == 'GUIDE' and self.heartbeat()['rx_monotonic_ns'] > confirmed_at_ns
+
+        def timeout_message():
+            if self.mode() == 'GUIDE_INIT':
+                return 'VKFly 指点初始化超时，最后模式 17'
+            return '确认指点模式超时'
+
+        self.wait(entered, self.timing['mode_wait_s'], '确认指点模式', timeout_message=timeout_message)
         self.guided()
         self.acks[192] = 0
 

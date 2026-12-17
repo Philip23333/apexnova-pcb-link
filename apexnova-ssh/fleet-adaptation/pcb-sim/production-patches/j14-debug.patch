@@ -1,0 +1,91 @@
+--- a/j14_service.py
++++ b/j14_service.py
+@@ -15,4 +15,5 @@
+ from j14_telemetry_rx import BIT_NS, UartReceiver
+ from j14_frames import records
++from j14_debug import J14DebugCapture
+ from j14_commands import command_frame, matches_reply, validate_request
+ 
+@@ -78,5 +79,6 @@
+ 
+ class Service:
+-    def __init__(self, tx, pipe, worker, listener, selector, mode_lock, active, defer_until):
++    def __init__(self, tx, pipe, worker, listener, selector, mode_lock, active, defer_until, debug):
++        self.debug = debug
+         self.tx = tx
+         self.pipe = pipe
+@@ -110,4 +112,6 @@
+         return {
+             "ok": True, "service": "j14-gpio", "rx_mode": self.mode,
++            "debug_mode": self.debug.enabled,
++            "debug_dropped": self.debug.dropped + self.debug.writer_dropped,
+             "uptime_s": round((now - self.started) / NS, 1),
+             "heartbeat_age_s": (round((now - self.heartbeat["rx_monotonic_ns"]) / NS, 3)
+@@ -186,4 +190,6 @@
+             self.send(conn, {"ok": False, "error": str(exc)}, close=True)
+             return
++        self.debug.wire("TX", frame, sent["end_ns"], request_seq=sequence,
++                        command=request["command"])
+         self.counts["sent"] += 1
+         self.last_tx_check = {"wire_request_confirmed": False, "max_late_ns": sent["max_late_ns"],
+@@ -227,4 +233,22 @@
+                     self.send(conn, rec)
+             return
++        if rec.get("msg") == "COMMAND_ACK" and self.debug.enabled:
++            pending = self.pending
++            if pending is None:
++                decision = "no_pending_request"
++            elif (rec["sys"], rec["comp"]) != (1, 1):
++                decision = "source_mismatch"
++            elif not pending["end_ns"] - BIT_NS <= rec["rx_monotonic_ns"] <= pending["deadline"]:
++                decision = "outside_request_window"
++            elif not matches_reply(rec, pending["request"]):
++                decision = "reply_mismatch"
++            else:
++                decision = "candidate"
++            self.debug.event("ack", decision=decision, request_seq=pending["sequence"] if pending else None,
++                             rx_monotonic_ns=rec["rx_monotonic_ns"],
++                             ack_command=rec.get("command"), result=rec.get("result"),
++                             result_param2=rec.get("result_param2"), source_system=rec["sys"],
++                             source_component=rec["comp"], target_system=rec.get("target_system"),
++                             target_component=rec.get("target_component"))
+         if (rec["sys"], rec["comp"]) != (1, 1):
+             return
+@@ -265,4 +289,8 @@
+         self.pending = None
+         self.counts["matched"] += 1
++        self.debug.event("reply_matched", request_seq=pending["sequence"],
++                         command=pending["request"]["command"], reply=rec["msg"],
++                         rx_monotonic_ns=rec["rx_monotonic_ns"], result=rec.get("result"),
++                         wire_request_confirmed=True)
+         self.last_response = dict(rec, ok=rec.get("msg") != "COMMAND_ACK" or rec.get("result") == 0, request_seq=pending["sequence"], wire_request_confirmed=True,
+                                   response_delay_ms=round((rec["rx_monotonic_ns"] - stop) / 1e6, 3))
+@@ -277,5 +305,8 @@
+                 self.pending["rx_edges"].extend(edges)
+                 self.pending["tx_edges"].extend(tx_edges)
+-            self.buffer.extend(self.receiver.feed(end, edges, self.ticks))
++            data = self.receiver.feed(end, edges, self.ticks)
++            if data and self.debug.enabled:
++                self.debug.wire("RX", data, self.ticks[-len(data)])
++            self.buffer.extend(data)
+             for rec in records(self.buffer, byte_starts=self.ticks,
+                                include_parameters=True, statistics=self.counts):
+@@ -301,4 +332,8 @@
+             self.pending = None
+             self.counts["timeouts"] += 1
++            self.debug.event("reply_timeout", request_seq=pending["sequence"],
++                             command=pending["request"]["command"],
++                             candidate_seen=pending["candidate"] is not None,
++                             tx_check=self.last_tx_check)
+             self.send(conn, {"ok": False, "error": "request and matching response not both verified",
+                              "tx_check": self.last_tx_check, "ack": pending.get("ack")}, close=True)
+@@ -372,5 +407,8 @@
+         listener.listen(16)
+         selector = stack.enter_context(selectors.DefaultSelector())
+-        Service(pair, reader, worker, listener, selector, mode_lock, active, defer_until).run()
++        # Start the log thread after forking the GPIO sampler.
++        debug = J14DebugCapture()
++        stack.callback(debug.close)
++        Service(pair, reader, worker, listener, selector, mode_lock, active, defer_until, debug).run()
+ 
+ 

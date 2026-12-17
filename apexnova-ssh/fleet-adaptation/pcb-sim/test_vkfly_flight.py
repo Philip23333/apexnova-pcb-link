@@ -1,5 +1,6 @@
 """Offline NJ535S mission path. No hardware or network."""
 import time
+from collections import deque
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
@@ -15,8 +16,12 @@ class FakeLink:
 
     def __init__(self):
         self.sent = []
+        self.point_modes = (18,)
+        self.pending_modes = deque()
 
     def snapshot(self):
+        if self.pending_modes:
+            self.mode = self.pending_modes.popleft()
         def msg(**data):
             return dict(fresh=True, data=dict(sys=1, comp=1, check_status='VALID', rx_monotonic_ns=time.monotonic_ns(), **data))
         messages = dict(HEARTBEAT=msg(autopilot=30, type=2, custom_mode=self.mode,
@@ -38,7 +43,7 @@ class FakeLink:
         if not self.reject:
             if op == 'arm': self.armed, self.mode = True, 10
             if op == 'takeoff': self.height, self.reason, self.mode = 3000, 9, 11
-            if op == 'point': self.mode = 18
+            if op == 'point': self.pending_modes.extend(self.point_modes)
             if op == 'land': self.mode = 19
         return dict(ok=not self.reject, wire_request_confirmed=True, sys=1, comp=1, msg='COMMAND_ACK',
                     command=MISSION_IDS[op], result=2 if self.reject else 0)
@@ -94,6 +99,38 @@ class TestVKFly(TestCase):
         self.flight.reposition(self.point, 1)
         self.assertEqual(self.flight.finish('LAND'), 'LAND_LANDED')
         self.assertEqual(self.link.sent, ['arm', 'takeoff', 'point', 'land'])
+
+    def test_point_waits_for_guide_after_initialization(self):
+        self.link.mode, self.link.armed = 18, True
+        self.link.point_modes = (17, 17, 18)
+        self.flight.reposition(self.point, 1)
+        self.assertEqual(self.flight.mode(), 'GUIDE')
+        self.assertEqual(self.flight.acks, {192: 0})
+        self.assertEqual(self.link.sent, ['point'])
+
+    def test_point_initialization_times_out(self):
+        self.link.mode, self.link.armed = 18, True
+        self.link.point_modes = (17,)
+        self.flight.timing['mode_wait_s'] = 0.2
+        with self.assertRaisesRegex(RuntimeError, '指点初始化超时，最后模式 17'):
+            self.flight.reposition(self.point, 1)
+        self.assertEqual(self.flight.acks, {})
+        self.assertEqual(self.link.sent, ['point'])
+
+    def test_point_initialization_stops_on_poshold(self):
+        self.link.mode, self.link.armed = 18, True
+        self.link.point_modes = (17, 17, 4, 18)
+        with self.assertRaisesRegex(RuntimeError, '指点期间控制权变化'):
+            self.flight.reposition(self.point, 1)
+        self.assertEqual(self.flight.mode(), 'POSHOLD')
+        self.assertEqual(self.flight.acks, {})
+        self.assertEqual(self.link.sent, ['point'])
+
+    def test_point_initialization_before_request_blocks_send(self):
+        self.link.mode, self.link.armed = 17, True
+        with self.assertRaisesRegex(RuntimeError, '已退出指点模式'):
+            self.flight.reposition(self.point, 1)
+        self.assertEqual(self.link.sent, [])
 
     def test_vendor_status(self):
         from pcb.j14 import telemetry_values
