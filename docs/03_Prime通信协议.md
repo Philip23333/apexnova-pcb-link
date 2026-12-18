@@ -74,6 +74,24 @@ SINGLE、DISTANCE.pose 和 TIME.pose 可附带 `body_yaw_deg`。C12 预检和执
 
 ## 2026-12-15 任务拒绝和原图归档回执
 
-只有提交被明确拒绝、该运行不存在且板端空闲时，`pcb.run.ack` 才同时返回相同 `run_id` 和 `not_started=true`。超时、查无记录和同 ID 冲突均不能单独作为未启动证据。`pcb.device.query` 只读返回 `active`，空闲时为 JSON null。
+只有提交被明确拒绝、该运行不存在且板端空闲时，`pcb.run.ack` 才同时返回相同 `run_id` 和 `not_started=true`。超时、查无记录和同 ID 冲突均不能单独作为未启动证据。`pcb.device.query` 返回 `active`，空闲时为 JSON null；设备放行还需核对下述飞行状态字段。
 
 平台确认存储成功后通过 `pcb.photo.request` 携带 `run_id`、`capture_id`、`offset=size_bytes` 和 `archive_sha256`。板端检查任务、照片清单和本地文件后，以 `pcb.photo.chunk` 返回 `retained=true`。重复回执保留第一次确认时间。旧平台没有回执时一直保留副本。板端不操作相机卡内文件。
+
+## 设备飞行状态与禁飞恢复
+
+2026-12-17，对应提交 61da402。[业务处理器](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/prime_business.py) 接收 pcb.device.query 后返回 pcb.device.info，沿用请求 request_id，成功 status=200。
+
+| 返回字段 | 类型 | 含义 |
+| --- | --- | --- |
+| mode | 字符串 | 当前调度模式 |
+| active | 字符串或 null | 活动运行 ID，空闲为 null |
+| home | 对象或 null | 当前设备 home 信息 |
+| flight_inhibited | 布尔 | 是否存在持久化飞行禁用标记 |
+| ground_confirmed | 布尔 | 本轮地面状态累计是否达到确认时长 |
+
+查询不发送飞行指令，会推进注册表的地面证据累计；满足持续确认时自动删除禁飞标记。存在活动任务、无遥测或飞行模式非 real 时，地面累计清零并返回 ground_confirmed=false。旧注册表未实现 flight_status() 时可缺少两个飞行状态字段，调用方应按字段缺失处理。
+
+地面证据要求同时满足上锁、近地静止，以心跳与位置帧较早的时间戳推进。默认持续 3 秒；时间戳倒退或相邻有效采样间隔超过 4 秒时重新计时，确认时最新证据距当前不超过 2 秒。地面确认时长由 flight.ack_recovery.ground_confirm_s 覆盖，见 [配置指南](02_三端配置指南.md)。
+
+天枢释放旧任务会话后，通过设备查询复核 PCB 空闲、禁飞状态和地面确认结果，再恢复派单。PCB 对任务启动和观测台飞行指令均执行禁飞检查。实现见 [Registry.flight_status](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/server.py)，部署配套见 [运维说明](06_部署与运维.md)。

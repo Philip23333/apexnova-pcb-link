@@ -1,6 +1,6 @@
 # 系统架构与 ADR
 
-2026-12-15 · 适用于 PCB 调度程序及其天枢接入。部署版本与验证范围见 [测试与验收](07_测试与验收.md)。
+2026-12-17 · 适用于 PCB 调度程序及其天枢接入。部署版本与验证范围见 [测试与验收](07_测试与验收.md)。
 
 ```mermaid
 flowchart LR
@@ -9,7 +9,8 @@ flowchart LR
   Prime <-->|设备路由| PCB[PCB 调度器]
   PCB --> Run[运行快照和原图]
   PCB <--> Camera[C12 代理或仿真相机]
-  J14[J14 遥测] --> PCB
+  PCB <-->|指令和遥测| J14[J14 服务]
+  J14 <-->|厂商协议| FC[VKFly 飞控]
   PCB --> SITL[仿真飞控]
   Camera -->|本地日志桥| PCB
   API --> RustFS[原图对象存储]
@@ -57,3 +58,16 @@ stateDiagram-v2
 | MQ 持久化后确认 | 消费失败由服务端重试，数据库按身份幂等 | [API ADR-051](https://github.com/jieduanzhe/apexnova-tianshu-api/blob/master/docs/adr/2026-12-14-051-pcb-log-rocketmq.md) |
 | 拆分业务和日志参数 | 调度器与观测页共用校验和默认值 | [配置模型](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/config_model.py) |
 | 观测独立运行 | SSH 只承担文件读取、运维及调试连接 | [部署与运维](06_部署与运维.md) |
+
+## 2026-12-17 实飞指令与收尾决策
+
+| 决策 | 原因与行为 | 实现入口 |
+| --- | --- | --- |
+| 指令回执与动作状态分别核验 | 缺少有效 ACK 后观察请求发出后的遥测；动作已生效即继续，满足对应条件才补发。飞控明确拒绝直接结束该指令，IN_PROGRESS 进入观察且禁止补发 | [VKFlyFlight](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/vkfly_flight.py)、[证据矩阵](04_硬件适配与协议.md#实飞指令回执恢复) |
+| 恢复阶段独立设置遥测时效 | 低频消息采用恢复窗口配置；仍核对 CRC、来源、采样模式和请求后时间戳。正常导航继续执行正常时效检查 | [配置指南](02_三端配置指南.md)、[状态解析](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/vkfly_state.py) |
+| 任务终态与设备放行分别维护 | 异常收尾无法确认时持久化禁飞并结束任务；后续通过地面复核解除禁飞，照片归档独立推进 | [Registry](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/server.py)、[设备查询合同](03_Prime通信协议.md#设备飞行状态与禁飞恢复) |
+| 航向随真实指点指令下发 | 将任务机身航向写入 192.param4，补发和位置修正沿用同一值；拍照前核对实际航向稳定性 | [J14 编码](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/j14_commands.py)、[任务协议](03_Prime通信协议.md) |
+
+进程重启发现磁盘中尚未结束的运行时，先设置禁飞，再将旧运行恢复为 FAILED、flight_result=UNKNOWN。解除禁飞依赖后续持续的上锁、近地静止遥测。active=null 表示调度器当前空闲，设备放行还需核对禁飞和地面确认字段。
+
+本节对应代码提交 `59290bb`、`61da402`。当日逐次任务、合并后的故障分类和复测结果见 [12 月 17 日实飞记录](测试记录/261217/详细版.md)。
