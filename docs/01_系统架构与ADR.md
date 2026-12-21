@@ -65,9 +65,9 @@ stateDiagram-v2
 | --- | --- | --- |
 | 指令回执与动作状态分别核验 | 缺少有效 ACK 后观察请求发出后的遥测；动作已生效即继续，满足对应条件才补发。飞控明确拒绝直接结束该指令，IN_PROGRESS 进入观察且禁止补发 | [VKFlyFlight](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/vkfly_flight.py)、[证据矩阵](04_硬件适配与协议.md#实飞指令回执恢复) |
 | 恢复阶段独立设置遥测时效 | 低频消息采用恢复窗口配置；仍核对 CRC、来源、采样模式和请求后时间戳。正常导航继续执行正常时效检查 | [配置指南](02_三端配置指南.md)、[状态解析](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/vkfly_state.py) |
-| 任务终态与设备放行分别维护 | 异常收尾无法确认时持久化禁飞并结束任务；后续通过地面复核解除禁飞，照片归档独立推进 | [Registry](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/server.py)、[设备查询合同](03_Prime通信协议.md#设备飞行状态与禁飞恢复) |
+| 任务终态与设备放行分别维护 | 下发后失败或连续失联 15 秒时，API 保留执行锁，等待设备页手动重置；PCB 仅保留活动运行互斥，照片归档独立推进 | [Registry](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/server.py)、[设备查询合同](03_Prime通信协议.md#设备飞行状态与禁飞恢复) |
 | 航向随真实指点指令下发 | 将任务机身航向写入 192.param4，补发和位置修正沿用同一值；拍照前核对实际航向稳定性 | [J14 编码](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/j14_commands.py)、[任务协议](03_Prime通信协议.md) |
 
-进程重启发现磁盘中尚未结束的运行时，先设置禁飞，再将旧运行恢复为 FAILED、flight_result=UNKNOWN。解除禁飞依赖后续持续的上锁、近地静止遥测。active=null 表示调度器当前空闲，设备放行还需核对禁飞和地面确认字段。
+PCB 重启时先占用活动运行槽完成恢复，再将中断运行记录为 FAILED、flight_result=UNKNOWN。active=null 表示调度器空闲；天枢是否允许重新派单由 API 执行锁决定。
 
 本节对应代码提交 `59290bb`、`61da402`。当日逐次任务、合并后的故障分类和复测结果见 [12 月 17 日实飞记录](测试记录/261217/详细版.md)。

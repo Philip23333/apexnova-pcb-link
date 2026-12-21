@@ -224,6 +224,11 @@ class RunContext:
     event: Callable
     singles: dict
     segments: dict
+    cancelled: Callable = lambda: False
+
+
+class StopRequested(RuntimeError):
+    pass
 
 
 class Mission:
@@ -243,6 +248,8 @@ class Mission:
         self.confirmed = []
         self.missed_photos = 0
         self.media_failures = 0
+        self.cancelled = context.cancelled
+        self.handling_failure = False
 
     def event(self, kind, **details):
         if kind == 'MISSED':
@@ -267,7 +274,12 @@ class Mission:
                 details['related_records'] = log.evidence(names, action_id)
         self.write_event(kind, **details)
 
+    def check_stop(self):
+        if not getattr(self, 'handling_failure', False) and getattr(self, 'cancelled', lambda: False)():
+            raise StopRequested('操作员请求停止任务')
+
     def sample(self):
+        self.check_stop()
         position = self.flight.position()
         if position and (not self.positions or self.positions[-1]['sample'] != position['sample']):
             self.positions.append(position)
@@ -483,16 +495,19 @@ class Mission:
         flight_config = self.pack['flight']
         owns_flight = False
         try:
+            self.check_stop()
             self.flight = self.open_flight()
             if self.flight.armed() is not False:
                 raise RuntimeError('已有飞行任务或飞控状态未知')
             self.camera = self.cameras.open(self.directory, self.event)
             self.event('ACCEPTED')
+            self.check_stop()
             self.event('TAKEOFF')
             owns_flight = True
             self.flight.takeoff(flight_config['takeoff']['height_m'])
             prior = None
             for point in flight_config['points']:
+                self.check_stop()
                 segment = None
                 if prior and (action := self.segments.get((prior['id'], point['id']))):
                     pose = action['pose'] if 'pose' in action else self.singles[action['pose_from']]
@@ -513,6 +528,7 @@ class Mission:
                     self.photo_at(point, budget)
                 until = time.monotonic() + point.get('hold_s', 0)
                 while time.monotonic() < until:
+                    self.check_stop()
                     self.flight.poll(.05)
                     self.flight.guided()
                 prior = point
@@ -527,6 +543,7 @@ class Mission:
             else:
                 self.event('SUCCEEDED', flight_result=result)
         except Exception as error:
+            self.handling_failure = True
             result = self.flight.mode() if self.flight else None
             self.event('FAILURE', reason=str(error), mode=result)
             abort = getattr(self.flight, 'abort', None)
@@ -541,7 +558,8 @@ class Mission:
                     self.event('FINISH_FAILED', reason=str(finish_error), flight_result=result)
             if self.confirmed:
                 self.fetch_photos()
-            self.event('FAILED', reason=str(error), flight_result=result)
+            self.event('FAILED', reason=str(error), flight_result=result,
+                       stop_confirmed=isinstance(error, StopRequested) and (not owns_flight or result == 'GROUND_LOCKED' or str(result).endswith('_LANDED')))
         finally:
             if self.camera:
                 self.camera.close()

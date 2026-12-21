@@ -153,6 +153,8 @@ class PrimeBusiness:
                 if len(json.dumps(pack, separators=(',', ':')).encode()) > MAX_REQUEST_BYTES:
                     raise ValueError('任务包过大')
                 self.registry.start(pack)
+            elif action == 'pcb.run.stop':
+                self.registry.stop(run_id)
             elif action != 'pcb.run.query':
                 raise ValueError('未知任务请求')
             with self.registry.lock:

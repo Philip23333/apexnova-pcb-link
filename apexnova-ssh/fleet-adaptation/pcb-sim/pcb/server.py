@@ -41,8 +41,7 @@ class Registry:
         self.runs = {}
         self.notify = None
         self.active = None
-        self.flight_inhibit_enabled = os.environ.get('PCB_FLIGHT_INHIBIT_ENABLED', 'true').lower() != 'false'
-        self.flight_inhibit = root / 'flight-inhibit.json'
+        self.stop_requests = set()
         self.ground_evidence = None
         root.mkdir(parents=True, exist_ok=True)
         interrupted = []
@@ -53,22 +52,12 @@ class Registry:
             if run['status'] not in TERMINAL:
                 interrupted.append(run_id)
         if interrupted:
-            if self.settings.flight['mode'] == 'real':
-                self.inhibit_flight(interrupted[0])
             self.active = interrupted[0]
             threading.Thread(target=self.recover, args=(interrupted,), daemon=True).start()
 
-    def inhibit_flight(self, run_id):
-        if not self.flight_inhibit_enabled:
-            return
-        temporary = self.flight_inhibit.with_suffix('.tmp')
-        temporary.write_text(json.dumps({'run_id': run_id}), encoding='utf-8')
-        temporary.replace(self.flight_inhibit)
-        self.ground_evidence = None
-
     def flight_status(self):
         with self.lock:
-            inhibited = self.flight_inhibit_enabled and self.flight_inhibit.exists()
+            inhibited = False
             if self.active or not self.telemetry or self.settings.flight['mode'] != 'real':
                 self.ground_evidence = None
                 return inhibited, False
@@ -86,20 +75,21 @@ class Registry:
             self.ground_evidence = (first, stamp)
             stable = (stamp - first >= self.settings.flight['ack_recovery']['ground_confirm_s'] * 1e9
                       and 0 <= now - stamp / 1e9 <= 2)
-            if stable and inhibited:
-                self.flight_inhibit.unlink()
-                inhibited = False
             return inhibited, stable
 
-    def refresh_flight_inhibit(self):
-        return self.flight_inhibit_enabled and self.flight_inhibit.exists() and self.flight_status()[0]
+    def stop(self, run_id):
+        with self.lock:
+            run = self.runs.get(run_id)
+            if run is None:
+                raise ValueError('运行不存在')
+            if run['status'] not in TERMINAL and self.active == run_id:
+                self.stop_requests.add(run_id)
+            return run
 
     def flight_command(self, request):
         with self.lock:
             if self.active:
                 raise Conflict('PCB 任务执行期间无法下发观测页指令')
-            if self.refresh_flight_inhibit():
-                raise Conflict('飞控收尾状态待核验，设备禁止执行指令')
             if self.telemetry is None:
                 raise Unavailable('J14 飞控通道未启用')
             if self.journal:
@@ -130,13 +120,13 @@ class Registry:
     def event(self, run_id, kind, **details):
         with self.lock:
             run = self.runs[run_id]
-            if kind == 'FINISH_FAILED' and details.get('flight_result') == 'RECOVERY_UNCONFIRMED':
-                self.inhibit_flight(run_id)
             events = run['events']
             related = details.pop('related_records', None)
             events.append(dict(id=len(events) + 1, type=kind, at=datetime.now(timezone.utc).isoformat(), **details))
             if kind in ('ACCEPTED', 'TAKEOFF', 'REPOSITION', 'ARRIVED', 'FINISHING', *TERMINAL):
                 run['status'] = kind
+            if kind == 'FAILED' and 'stop_confirmed' in details:
+                run['stop_confirmed'] = details['stop_confirmed']
             if kind == 'PHOTO':
                 run['photos'].append(events[-1])
             temporary = self.root / run_id / 'run.tmp'
@@ -158,8 +148,6 @@ class Registry:
                 return existing
             if self.active:
                 raise Conflict('该设备正在执行 PCB 任务')
-            if self.refresh_flight_inhibit():
-                raise Conflict('飞控收尾状态待核验，设备禁止执行新任务')
             if pack.get('kind') == motor_photo_test.KIND:
                 if self.journal is None or self.telemetry is None:
                     raise Unavailable('电机拍照测试要求日志与 J14 通道')
@@ -187,11 +175,12 @@ class Registry:
                 try:
                     context = RunContext(pack, directory,
                                          lambda kind, **details: self.event(run_id, kind, **details),
-                                         singles, segments)
+                                         singles, segments, lambda: run_id in self.stop_requests)
                     self.create_mission(context).execute()
                 finally:
                     with self.lock:
                         self.active = None
+                        self.stop_requests.discard(run_id)
 
             threading.Thread(target=execute, daemon=True).start()
             return self.runs[run_id]

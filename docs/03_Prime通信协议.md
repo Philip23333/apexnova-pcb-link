@@ -74,7 +74,7 @@ SINGLE、DISTANCE.pose 和 TIME.pose 可附带 `body_yaw_deg`。C12 预检和执
 
 ## 2026-12-15 任务拒绝和原图归档回执
 
-只有提交被明确拒绝、该运行不存在且板端空闲时，`pcb.run.ack` 才同时返回相同 `run_id` 和 `not_started=true`。超时、查无记录和同 ID 冲突均不能单独作为未启动证据。`pcb.device.query` 返回 `active`，空闲时为 JSON null；设备放行还需核对下述飞行状态字段。
+只有提交被明确拒绝、该运行不存在且板端空闲时，`pcb.run.ack` 才同时返回相同 `run_id` 和 `not_started=true`。超时、查无记录和同 ID 冲突均不能单独作为未启动证据。`pcb.device.query` 返回 `active`，空闲时为 JSON null；任务互斥由板端活动运行和 API 执行锁控制。
 
 平台确认存储成功后通过 `pcb.photo.request` 携带 `run_id`、`capture_id`、`offset=size_bytes` 和 `archive_sha256`。板端检查任务、照片清单和本地文件后，以 `pcb.photo.chunk` 返回 `retained=true`。重复回执保留第一次确认时间。旧平台没有回执时一直保留副本。板端不操作相机卡内文件。
 
@@ -87,11 +87,15 @@ SINGLE、DISTANCE.pose 和 TIME.pose 可附带 `body_yaw_deg`。C12 预检和执
 | mode | 字符串 | 当前调度模式 |
 | active | 字符串或 null | 活动运行 ID，空闲为 null |
 | home | 对象或 null | 当前设备 home 信息 |
-| flight_inhibited | 布尔 | 是否存在持久化飞行禁用标记 |
+| flight_inhibited | 布尔 | 兼容字段，固定 false，不再持久化禁飞标记 |
 | ground_confirmed | 布尔 | 本轮地面状态累计是否达到确认时长 |
 
-查询不发送飞行指令，会推进注册表的地面证据累计；满足持续确认时自动删除禁飞标记。存在活动任务、无遥测或飞行模式非 real 时，地面累计清零并返回 ground_confirmed=false。旧注册表未实现 flight_status() 时可缺少两个飞行状态字段，调用方应按字段缺失处理。
+查询不发送飞行指令，地面状态仅用于展示，不控制 API 执行锁的释放。PCB 保留活动运行互斥，不再创建或读取持久化禁飞标记。历史机制见 2026-12-17 提交记录。
 
-地面证据要求同时满足上锁、近地静止，以心跳与位置帧较早的时间戳推进。默认持续 3 秒；时间戳倒退或相邻有效采样间隔超过 4 秒时重新计时，确认时最新证据距当前不超过 2 秒。地面确认时长由 flight.ack_recovery.ground_confirm_s 覆盖，见 [配置指南](02_三端配置指南.md)。
+## API 单层执行锁及停止协议（2026-12-21）
 
-天枢释放旧任务会话后，通过设备查询复核 PCB 空闲、禁飞状态和地面确认结果，再恢复派单。PCB 对任务启动和观测台飞行指令均执行禁飞检查。实现见 [Registry.flight_status](../apexnova-ssh/fleet-adaptation/pcb-sim/pcb/server.py)，部署配套见 [运维说明](06_部署与运维.md)。
+标准链路为 API → Prime → PCB，任务包使用 mission_pack。Prime 允许透传 `pcb.run.stop`，请求携带 `run_id`；PCB 返回 `pcb.run.snapshot` 和原运行快照。重复停止请求幂等，不新建运行。请求回执说明停止请求已登记；API 持续查询原运行直到终态。
+
+PCB 在航点、采样及等待等协作检查点处理取消，复用现有异常退出和返航/落地收尾。正在等待飞控或取照片的调用可能延迟到下一个检查点。终态 FAILED 快照顶层的 `stop_confirmed=true` 表示停止请求已处理且未起飞或收尾结果已确认落地；否则为 false。API 收到确认后释放占用。
+
+API 使用设备会话单层锁：ACTIVE → STOPPING → RELEASED；停止 15 秒未确认可手动重置。下发后失败、连续失联 15 秒进入 NEEDS_RESET。成功不等待照片归档即可释放。重置检查租户、设备控制权限、ownerId 和 generation，在同一事务中终结旧任务、取消旧发送资格、清除占用并递增 generation，保留历史和照片；重置不发飞控控制指令。设备接口为 POST /api/v1/customer/drone-sessions/{device}/stop 和 /reset，请求体为 {ownerId,generation}，操作写审计日志。
