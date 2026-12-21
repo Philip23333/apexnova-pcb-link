@@ -41,6 +41,7 @@ class Registry:
         self.runs = {}
         self.notify = None
         self.active = None
+        self.flight_inhibit_enabled = os.environ.get('PCB_FLIGHT_INHIBIT_ENABLED', 'true').lower() != 'false'
         self.flight_inhibit = root / 'flight-inhibit.json'
         self.ground_evidence = None
         root.mkdir(parents=True, exist_ok=True)
@@ -58,6 +59,8 @@ class Registry:
             threading.Thread(target=self.recover, args=(interrupted,), daemon=True).start()
 
     def inhibit_flight(self, run_id):
+        if not self.flight_inhibit_enabled:
+            return
         temporary = self.flight_inhibit.with_suffix('.tmp')
         temporary.write_text(json.dumps({'run_id': run_id}), encoding='utf-8')
         temporary.replace(self.flight_inhibit)
@@ -65,7 +68,7 @@ class Registry:
 
     def flight_status(self):
         with self.lock:
-            inhibited = self.flight_inhibit.exists()
+            inhibited = self.flight_inhibit_enabled and self.flight_inhibit.exists()
             if self.active or not self.telemetry or self.settings.flight['mode'] != 'real':
                 self.ground_evidence = None
                 return inhibited, False
@@ -89,7 +92,7 @@ class Registry:
             return inhibited, stable
 
     def refresh_flight_inhibit(self):
-        return self.flight_inhibit.exists() and self.flight_status()[0]
+        return self.flight_inhibit_enabled and self.flight_inhibit.exists() and self.flight_status()[0]
 
     def flight_command(self, request):
         with self.lock:
