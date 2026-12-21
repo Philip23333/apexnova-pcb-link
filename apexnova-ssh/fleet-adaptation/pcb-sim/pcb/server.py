@@ -381,7 +381,9 @@ def main():
                              read_timeout=settings.logging['bridge_read_timeout_s'])
         if prime_config.exists():
             from .prime import start_telemetry
-            start_telemetry(prime_config, registry.telemetry)
+            from .dashboard_snapshot import DashboardSnapshot
+            start_telemetry(prime_config, registry.telemetry,
+                            DashboardSnapshot(registry, business is not None))
         if journal and settings.flight['j14']['enabled']:
             from .j14_logging import observe_j14
             threading.Thread(target=observe_j14, args=(settings.flight['j14'], journal), daemon=True).start()

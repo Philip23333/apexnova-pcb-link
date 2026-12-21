@@ -13,7 +13,6 @@ from unittest.mock import Mock, patch
 from pcb.j14 import J14Telemetry
 from pcb.j14_commands import command_frame, matches_reply, validate_request
 from pcb.server import Registry, handler
-from tools.dashboard import handler as dashboard_handler
 
 
 class CommandPolicyTest(TestCase):
@@ -104,32 +103,3 @@ class CommandHttpTest(TestCase):
             self.assertEqual(json.load(response), {'ok': True, 'result': 0})
         registry.flight_command.assert_called_once_with({'command': 'read-version'})
 
-    def test_dashboard_requires_origin_token_and_confirmation_before_dispatch(self):
-        source = Mock()
-        source.get.return_value = []
-        server = self.serve(dashboard_handler(source, 5196))
-        base = f'http://127.0.0.1:{server.server_port}'
-        with urllib.request.urlopen(urllib.request.Request(base + '/api/dashboard',
-                headers={'Host': '127.0.0.1:5196'})) as response:
-            csrf = json.load(response)['csrf']
-        source.get.reset_mock()
-        body = {'command': 'motor-test', 'motor': 1, 'confirmed': True}
-        headers = {'Host': '127.0.0.1:5196', 'Origin': 'http://127.0.0.1:5196',
-                   'X-PCB-Dashboard': csrf}
-        for payload, extra, code in ((body, {'Origin': 'http://other.test'}, 403),
-                                     (body, {'X-PCB-Dashboard': 'wrong'}, 403),
-                                     ({'command': 'motor-test', 'motor': 1}, {}, 400),
-                                     ({'command': 'motor-test', 'motor': 5, 'confirmed': True}, {}, 400)):
-            request = urllib.request.Request(base + '/api/flight-command?profile=c12',
-                data=json.dumps(payload).encode(), headers=dict(headers, **extra))
-            with self.assertRaises(urllib.error.HTTPError) as error:
-                urllib.request.urlopen(request)
-            self.assertEqual(error.exception.code, code)
-            error.exception.close()
-        source.get.assert_not_called()
-        source.get.return_value = {'ok': True}
-        request = urllib.request.Request(base + '/api/flight-command?profile=c12',
-            data=json.dumps(body).encode(), headers=headers)
-        with urllib.request.urlopen(request) as response:
-            self.assertTrue(json.load(response)['ok'])
-        source.get.assert_called_once_with('flight-command', 'c12', body)

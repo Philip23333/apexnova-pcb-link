@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from tools.dashboard import DataSource
+from tools.diagnostics import DataSource
 from tools.ssh_tunnel import TelemetryTunnel
 
 
@@ -48,7 +48,7 @@ class TelemetryTunnelTest(TestCase):
 
     def test_dashboard_telemetry_bypasses_per_request_ssh(self):
         options = SimpleNamespace(data=None, ssh_config='test-config', ssh='c12-board', tunnel_port=19491)
-        with patch('tools.dashboard.TelemetryTunnel') as factory:
+        with patch('tools.diagnostics.TelemetryTunnel') as factory:
             source = DataSource(options)
             with patch.object(source, 'remote_get') as remote:
                 result = source.get('telemetry', 'c12')

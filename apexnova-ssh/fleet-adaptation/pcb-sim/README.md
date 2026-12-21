@@ -2,7 +2,7 @@
 
 [系统架构与 ADR](../../../docs/01_系统架构与ADR.md) · [三端配置指南](../../../docs/02_三端配置指南.md) · [部署与运维](../../../docs/06_部署与运维.md)
 
-`pcb/` 包含调度、飞控、相机适配、共用协议和日志模块。`pcb_board/` 包含 C12 板端代理与原图 FTP 下载。`tools/` 包含观测台、远端数据处理器与静态页面。根目录的原有 Python 入口继续支持既有命令和 systemd 配置。
+`pcb/` 包含调度、飞控、相机适配、共用协议和日志模块。`pcb_board/` 包含 C12 板端代理与原图 FTP 下载。`tools/` 包含维护诊断工具与远端数据处理器。根目录的原有 Python 入口继续支持既有命令和 systemd 配置。
 
 ## 配置
 
@@ -25,11 +25,9 @@
 
 ```sh
 python3 server.py --config /path/to/config.json
-python3 dashboard.py
-python3 observer.py --data /path/to/runs
 ```
 
-`install.sh` 安装三个包、默认值和静态资源，原 systemd 服务入口继续可用。`install-observer.sh` 从部署源码目录启动兼容入口。仿真相机子进程通过根目录 `payload.py` 进入包内实现。
+`install.sh` 安装三个包和默认值。仿真相机子进程通过根目录 `payload.py` 进入包内实现。
 
 板端代理目录 `/opt/apexnova/pcb-c12/` 需安装 `pcb/`、`pcb_board/` 和根目录 `c12_board_agent.py`。`pcb/` 需要包含 `defaults.json` 和 `logging.json`。代理在 `pcb-task.json` 的 `logging` 中填写设备编号和独占缓存路径，并读取该目录下的 `logging.json` 覆盖项。代理 systemd 覆盖文件为 `c12-board-agent.service.conf`。生产包继续从 `/home/neardi/c12-platform/app` 导入，所用解释器需有原生产依赖。
 
@@ -77,3 +75,11 @@ J14 归档使用 `watch` 被动订阅。`production-patches/j14_service.py.patch
 ### VKFly 指令 ACK 容错
 
 指点缺 ACK 时，飞控目标遥测匹配可确认已接受目标。实际到点由位置遥测确认。目标无法确认时，PCB 依据新鲜遥测核对飞行高度和可指点状态，符合条件才补发同一航点。解锁、起飞、指点和 RTL 的配置见[三端配置指南](../../../docs/02_三端配置指南.md#vkfly-实飞-ack-容错与会话核验)。在已应用 `j14_service.py.patch` 和 `j14-debug.patch` 的 J14 服务上继续应用 `production-patches/j14-mission-progress.patch`，使 `IN_PROGRESS` 随命令等待结果返回 PCB。生产基线哈希见原 `j14-manifest.json`。
+
+## 单设备 Dashboard
+
+客户端用户通过 `/ct/pcb-dashboard/{设备SN}` 查看状态。本地开发入口为 `http://127.0.0.1:5174/pcb-dashboard/{设备SN}`。PCB 每 4 秒随既有 Prime health 遥测主动上报 `pcb_dashboard`，API 在 Redis 保存最近快照，页面每 4 秒读取一次。连续 15 秒未收到新快照显示过期，离线后保留最后快照和接收时间。
+
+首版包括系统资源、调度任务、程序模块、连接和最近 20 条任务事件。资源趋势仅保留本次浏览最近 10 分钟。页面使用现有客户端登录状态及设备数据权限。
+
+原本地观测页、启动入口及静态资源已移除。维护脚本可使用 `tools.diagnostics` 和 `tools.observer_data`。安装时如目标环境仍运行旧 `apexnova-pcb-observer.service`，先停止并禁用该服务，再清理其旧页面文件。

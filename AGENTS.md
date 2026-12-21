@@ -17,7 +17,7 @@
 
 ## 本机运行入口
 
-- PCB 源码位于 `apexnova-ssh/fleet-adaptation/pcb-sim`，本机观测页为 `http://127.0.0.1:5196/`，启动入口为源码目录下的 `dashboard.py`。
+- PCB 源码位于 `apexnova-ssh/fleet-adaptation/pcb-sim`，本机单设备观测页为 `http://127.0.0.1:5174/pcb-dashboard/{设备SN}`，由客户端 Web 提供。
 - 板端 SSH 使用 WSL Ubuntu 中的 `/home/ubuntu/.ssh/c12/config` 和别名 `c12-board`。
 - 本机部署辅助文件位于 `C:/workspace/wmf_wksc/StageRobot/.local/pcb-migrate`，凭据内容留在本机配置文件中。
 

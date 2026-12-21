@@ -94,7 +94,7 @@ class SharedConfigurationTest(TestCase):
         import base64
         import subprocess
         import sys
-        from dashboard import remote_source
+        from tools.diagnostics import remote_source
         source = base64.b64decode(remote_source()).decode()
         with TemporaryDirectory() as directory:
             request = json.dumps({'action': 'profiles'}).encode()
@@ -109,7 +109,7 @@ class SharedConfigurationTest(TestCase):
         import base64
         import subprocess
         import sys
-        from dashboard import remote_source
+        from tools.diagnostics import remote_source
         root = self.root / 'runs'
         run_id = '11111111-1111-1111-1111-111111111111'
         photo_id = '22222222-2222-2222-2222-222222222222'

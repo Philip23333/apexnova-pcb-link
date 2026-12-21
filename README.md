@@ -5,7 +5,7 @@
 ## 从这里开始
 
 1. 进入 [pcb-sim](apexnova-ssh/fleet-adaptation/pcb-sim/README.md)，先执行 `python3 -B -m unittest test_configuration` 检查本地配置加载。板端部署按运维文档核对外部依赖。
-2. 在该目录执行 `python3 dashboard.py`，浏览器打开 `http://127.0.0.1:5196/`。远端观测使用 SSH 别名 `c12-board`。
+2. 使用客户端账号访问 `https://ts.jieduanzhe.com/ct/pcb-dashboard/{设备SN}`。本地开发访问 `http://127.0.0.1:5174/pcb-dashboard/{设备SN}`。
 3. 从 [调度器](apexnova-ssh/fleet-adaptation/pcb-sim/pcb/server.py)、[Prime 业务连接](apexnova-ssh/fleet-adaptation/pcb-sim/pcb/prime_business.py)、[板端代理](apexnova-ssh/fleet-adaptation/pcb-sim/pcb_board/) 或 [观测工具](apexnova-ssh/fleet-adaptation/pcb-sim/tools/) 进入源码。仿真机队单独参见 [环境说明](apexnova-ssh/fleet-adaptation/README.md)。
 
 ## 实施文档

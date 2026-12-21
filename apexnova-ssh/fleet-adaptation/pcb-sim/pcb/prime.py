@@ -102,11 +102,19 @@ def receive_nonce(socket, action):
     return reply['nonce']
 
 
-def publish(socket, device_id, key, telemetry):
+def publish(socket, device_id, key, telemetry, dashboard=None):
     nonce = receive_nonce(socket, 'pcb_challenge')
     action = 'pcb_register'
     while True:
-        health, live = telemetry_frames(telemetry.snapshot())
+        snapshot = telemetry.snapshot() if telemetry else {}
+        health, live = telemetry_frames(snapshot)
+        if dashboard:
+            try:
+                observation = dashboard.snapshot(snapshot)
+                if len(json.dumps(observation).encode()) <= 16000:
+                    health['pcb_dashboard'] = observation
+            except Exception:
+                logging.exception('PCB dashboard snapshot failed')
         packet = dict(action=action, health=health, live=live)
         if action == 'pcb_register':
             packet['device'] = dict(model='NJ535S', capabilities=['telemetry'])
@@ -114,13 +122,15 @@ def publish(socket, device_id, key, telemetry):
         mac = hmac.digest(key, f'{nonce}\n{device_id}\n{body}'.encode(), 'sha256').hex()
         socket.send(json.dumps(dict(id=device_id, body=body, mac=mac)))
         nonce = receive_nonce(socket, 'pcb_ack')
+        if dashboard:
+            dashboard.acknowledged()
         if action == 'pcb_register':
             logging.info('Prime registered %s', device_id)
             action = 'pcb_telemetry'
         time.sleep(4)
 
 
-def start_telemetry(path, telemetry):
+def start_telemetry(path, telemetry, dashboard=None):
     from websocket import create_connection, WebSocketException
 
     config = json.loads(path.read_text(encoding='utf-8'))
@@ -134,7 +144,7 @@ def start_telemetry(path, telemetry):
         while True:
             try:
                 with closing(create_connection(url, timeout=8, redirect_limit=0)) as socket:
-                    publish(socket, device_id, key, telemetry)
+                    publish(socket, device_id, key, telemetry, dashboard)
             except (OSError, ValueError, TypeError, AttributeError, WebSocketException) as error:
                 logging.warning('Prime telemetry %s: %s, retrying', device_id, type(error).__name__)
                 time.sleep(5)

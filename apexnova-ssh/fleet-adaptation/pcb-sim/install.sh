@@ -29,8 +29,6 @@ for package in pcb pcb_board tools; do
 done
 install -m 644 "$root/pcb-sim/pcb/defaults.json" "$root/pcb-sim/pcb/logging.json" "$target/pcb/"
 install -m 644 "$root/pcb-sim/pcb_board/j14_messages.json" "$target/pcb_board/j14_messages.json"
-install -d "$target/tools/observer"
-install -m 644 "$root"/pcb-sim/tools/observer/* "$target/tools/observer"
 if [[ ! -e "$target/config.json" ]]; then
     install -m 644 "$root/pcb-sim/config.json" "$target/config.json"
 fi
