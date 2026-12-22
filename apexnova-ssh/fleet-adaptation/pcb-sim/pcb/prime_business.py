@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from websocket import create_connection
 
-from . import config_model, photo_retention
+from . import config_model, photo_retention, recording
 
 # Older C12 images predate the shared transport defaults. Keep their wire settings.
 LOG_DEFAULTS = getattr(config_model, 'LOG_DEFAULTS', {'prime_ready_timeout_s': 5, 'prime_ack_timeout_s': 90})
@@ -142,7 +142,9 @@ class PrimeBusiness:
                 inhibited, ground = self.registry.flight_status()
                 flight_info.update(flight_inhibited=inhibited, ground_confirmed=ground)
             return dict(reply, action='pcb.device.info', mode=self.mode, active=self.registry.active,
-                        home=self.registry.vehicle.get('home'), **flight_info)
+                        home=self.registry.vehicle.get('home'), mission_pack_version=2,
+                        task_recording=recording.available(getattr(getattr(self.registry, 'settings', None), 'recording', {})),
+                        **flight_info)
         reply['action'] = 'pcb.run.ack' if action == 'pcb.run.submit' else 'pcb.run.snapshot'
         try:
             run_id = body['run_id']
@@ -161,7 +163,7 @@ class PrimeBusiness:
                 run = self.registry.runs.get(run_id)
                 if not run or run['pack']['device_id'] != self.device:
                     return dict(reply, status=404, error='运行不存在')
-                return dict(reply, snapshot=copy.deepcopy(run))
+                return dict(reply, snapshot=copy.deepcopy(self.registry.snapshot(run)))
         except (Conflict, Unavailable, RuntimeError) as error:
             reply.update(status=409, error=str(error))
         except (KeyError, TypeError, ValueError, AttributeError) as error:
@@ -196,6 +198,8 @@ class PrimeBusiness:
             run_id = str(UUID(body['run_id']))
             capture = str(UUID(body['capture_id']))
             offset = body['offset']
+            if body.get('media_type') == 'video':
+                return self.video(reply, run_id, capture, offset, body.get('archive_sha256'))
             if 'archive_sha256' in body:
                 try:
                     photo_retention.confirm(self.registry, self.device, run_id, capture, offset, body['archive_sha256'])
@@ -212,6 +216,28 @@ class PrimeBusiness:
             return dict(reply, status=200, offset=offset, bytes=base64.b64encode(chunk).decode())
         except (KeyError, OSError, ValueError, TypeError, OverflowError):
             return dict(reply, status=404, error='原图不存在')
+
+    def video(self, reply, run_id, capture, offset, receipt):
+        from .server import TERMINAL
+        with self.registry.lock:
+            run = self.registry.runs[run_id]
+            if run['pack']['device_id'] != self.device or run['status'] not in TERMINAL:
+                raise KeyError(capture)
+            media = next((item for item in run.get('videos', []) if item['capture_id'] == capture), None)
+            if media is None or type(offset) is not int or offset < 0:
+                raise KeyError(capture)
+        path = self.registry.root / run_id / (capture + '.mp4')
+        if receipt is not None:
+            if receipt != media['sha256'] or offset != media['size_bytes']:
+                return dict(reply, status=409, error='录像归档回执与板端记录不符')
+            path.unlink(missing_ok=True)
+            return dict(reply, status=200, retained=True, offset=offset, bytes='')
+        if offset >= media['size_bytes']:
+            raise ValueError('录像偏移超出范围')
+        with path.open('rb') as stream:
+            stream.seek(offset)
+            chunk = stream.read(self.photo_chunk_bytes)
+        return dict(reply, status=200, offset=offset, bytes=base64.b64encode(chunk).decode())
 
     def upload(self, batches):
         with self.log_lock:

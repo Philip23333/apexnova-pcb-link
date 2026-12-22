@@ -17,13 +17,14 @@ from .mission import Mission, MissionDeps, RunContext, validate
 from .camera_port import ConfiguredCameraFactory
 from .pcb_log import PcbLog
 from .j14 import J14Telemetry
-from . import motor_photo_test
+from . import motor_photo_test, recording
 
 
 MAX_REQUEST_BYTES = 128 * 1024
 MIN_TOKEN_BYTES = 32
 RUN_PATH = re.compile(r'/runs/([a-f0-9-]{36})(?:/photos/([a-f0-9-]{36}))?')
 TERMINAL = {'SUCCEEDED', 'FAILED'}
+MEDIA_ISSUES = {'MISSED', 'MEDIA_FAILED', 'CAMERA_FAILED', 'GIMBAL_FAILED', 'RECORDING_GAP'}
 
 
 class Registry:
@@ -112,29 +113,49 @@ class Registry:
                         self.event(run_id, 'PHOTO', **self.cameras.recover(self.root / run_id, photo))
                     except (OSError, RuntimeError) as error:
                         self.event(run_id, 'MEDIA_FAILED', **photo, reason=str(error) or type(error).__name__)
+                if run.get('pack', {}).get('payload', {}).get('record'):
+                    known = {item['capture_id'] for item in run.get('videos', [])}
+                    try:
+                        for segment in recording.segments(self.root / run_id, run_id):
+                            if segment['capture_id'] not in known:
+                                self.event(run_id, 'VIDEO', **segment)
+                    except (OSError, ValueError):
+                        pass
+                    self.event(run_id, 'RECORDING_GAP', reason='PCB 进程在任务期间重启')
                 self.event(run_id, 'FAILED', reason='PCB 进程在任务期间重启', flight_result='UNKNOWN')
         finally:
             with self.lock:
                 self.active = None
 
+    @staticmethod
+    def snapshot(run):
+        if run['status'] in TERMINAL:
+            return run
+        return {key: value for key, value in run.items() if key != 'media_issues'}
+
     def event(self, run_id, kind, **details):
         with self.lock:
             run = self.runs[run_id]
-            events = run['events']
+            deferred = kind in MEDIA_ISSUES
+            events = run.setdefault('media_issues', []) if deferred else run['events']
             related = details.pop('related_records', None)
             events.append(dict(id=len(events) + 1, type=kind, at=datetime.now(timezone.utc).isoformat(), **details))
             if kind in ('ACCEPTED', 'TAKEOFF', 'REPOSITION', 'ARRIVED', 'FINISHING', *TERMINAL):
                 run['status'] = kind
-            if kind == 'FAILED' and 'stop_confirmed' in details:
-                run['stop_confirmed'] = details['stop_confirmed']
+            if kind == 'FAILED':
+                for field in ('stop_confirmed', 'flight_finished'):
+                    if field in details:
+                        run[field] = details[field]
             if kind == 'PHOTO':
                 run['photos'].append(events[-1])
+            if kind == 'VIDEO':
+                run.setdefault('videos', []).append(events[-1])
             temporary = self.root / run_id / 'run.tmp'
             temporary.write_text(json.dumps(run, ensure_ascii=False), encoding='utf-8')
             temporary.replace(temporary.with_suffix('.json'))
-            if self.notify:
+            if self.notify and not deferred:
                 self.notify(run_id, events[-1])
-            if self.journal:
+            if self.journal and not deferred:
                 self.journal.record('mission', kind, 'LOCAL', details, execution_id=run_id,
                                     action_id=details.get('action_id', details.get('capture_id')),
                                     event_id=events[-1]['id'], related_records=related)
@@ -154,7 +175,7 @@ class Registry:
                 singles, segments = motor_photo_test.preflight(pack, self.settings), {}
             else:
                 singles, segments = validate(pack, self.vehicle['device_id'], self.max_waypoints)
-                if self.settings.flight['mode'] == 'real':
+                if self.settings.flight['mode'] == 'real' or pack['version'] == 2:
                     self.preflight(singles, segments, pack)
                 else:
                     self.preflight(singles, segments)
@@ -230,7 +251,7 @@ def handler(registry, token):
                 if not run:
                     self.respond(404, {'error': '运行不存在'})
                 elif route[2] is None:
-                    self.respond(200, run)
+                    self.respond(200, registry.snapshot(run))
                 elif any(p['capture_id'] == route[2] for p in run['photos']):
                     photo = registry.root / route[1] / (route[2] + '.jpg')
                     self.data(200, photo.read_bytes(), 'image/jpeg')
@@ -260,13 +281,13 @@ def handler(registry, token):
                         registry.journal.record('platform', 'MISSION_PACK_REQUEST', 'RX',
                                                 {'http_status': 200}, raw=request_bytes,
                                                 execution_id=run['pack']['run_id'])
-                        response_bytes = json.dumps(run, ensure_ascii=False).encode()
+                        response_bytes = json.dumps(registry.snapshot(run), ensure_ascii=False).encode()
                         registry.journal.record('platform', 'MISSION_PACK_RESPONSE', 'TX',
                                                 {'http_status': 200, 'status': run['status']},
                                                 raw=response_bytes, execution_id=run['pack']['run_id'])
                         self.data(200, response_bytes)
                     else:
-                        self.respond(200, run)
+                        self.respond(200, registry.snapshot(run))
             except Conflict as error:
                 self.respond(409, {'error': str(error)})
             except Unavailable as error:
@@ -283,6 +304,8 @@ def handler(registry, token):
 
 def build_registry(settings, journal=None):
     def preflight(singles, segments, pack=None):
+        if pack and pack['payload'].get('record') and not recording.available(getattr(settings, 'recording', {})):
+            raise Unavailable('PCB 录像需要配置本地 RTSP 视频源并安装 FFmpeg')
         if settings.flight['mode'] == 'real':
             from .vkfly_flight import check_pack
             if not settings.flight['j14']['enabled'] or not pack:
@@ -296,6 +319,11 @@ def build_registry(settings, journal=None):
             for segment in segments.values():
                 if 'pose' in segment:
                     device_target(segment['pose'], config)
+            if pack and pack.get('version') == 2:
+                for pitch in [pack['flight']['takeoff']['pitch_deg'],
+                              *(point['departure_pitch_deg'] for point in pack['flight']['points'])]:
+                    device_target(dict(body_yaw_deg=0, pitch_deg=pitch), config)
+                return
             try:
                 C12Camera.check(config)
             except (OSError, RuntimeError) as error:
@@ -320,7 +348,7 @@ def build_registry(settings, journal=None):
                            open_flight=lambda: open_flight(context.pack['run_id'], context.event),
                            cameras=cameras,
                            pose_wait_s=settings.gimbal['c12']['pose_wait_s'] if real else settings.gimbal['pose_wait_s'],
-                           timings=settings.mission)
+                           timings=settings.mission, recording=getattr(settings, 'recording', None))
         if context.pack.get('kind') == motor_photo_test.KIND:
             return motor_photo_test.MotorPhotoTest(context, deps, telemetry)
         return Mission(context, deps)

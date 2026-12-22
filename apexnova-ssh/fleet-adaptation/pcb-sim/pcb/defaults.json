@@ -13,6 +13,16 @@
     "_说明_token_file": "任务认证令牌文件，非空文件路径",
     "token_file": "token"
   },
+  "recording": {
+    "_说明_rtsp_url": "板端可直连的 C12 RTSP 视频源。留空时不提供任务录像。",
+    "rtsp_url": "",
+    "_说明_segment_s": "写盘视频分段时长，整数 [5, 120] s。",
+    "segment_s": 30,
+    "_说明_start_wait_s": "起飞前从打开录像进程到收到视频的最长等待，整数 (5, 60] s。",
+    "start_wait_s": 12,
+    "_说明_min_free_mib": "录像文件所在分区保留空间，整数 [32, 65536] MiB。",
+    "min_free_mib": 256
+  },
   "flight": {
     "_说明_mode": "任务飞控来源，simulation 为仿真，real 为 VKFly 真实设备（需启用 J14 并通过预检）",
     "mode": "simulation",

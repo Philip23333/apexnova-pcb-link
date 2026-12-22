@@ -1,3 +1,4 @@
+import hashlib
 import json
 import unittest
 from concurrent.futures import Future
@@ -9,6 +10,8 @@ from uuid import uuid4
 from pcb.config_model import effective_config
 from arrival import DEFAULT_CONFIG, load_config
 from mission import Mission, Segment, validate
+from pcb.mission import MediaActionError, MissionDeps, RunContext
+from pcb.recording import segments
 
 
 class MissionWaypointLimitTest(unittest.TestCase):
@@ -37,6 +40,53 @@ class MissionWaypointLimitTest(unittest.TestCase):
                 pack['flight']['points'] = points[:count]
                 with self.assertRaisesRegex(ValueError, f'航点数量须在 1 至 {limit} 之间'):
                     validate(pack, 'SIM1', limit)
+
+
+class MissionMediaBoundaryTest(unittest.TestCase):
+    def test_single_photo_failure_continues_to_next_waypoint_and_rtl(self):
+        points = [
+            dict(id='A', aircraft_heading_deg=30, departure_pitch_deg=90, hold_s=0),
+            dict(id='B', aircraft_heading_deg=45, departure_pitch_deg=30, hold_s=0),
+        ]
+        flight, camera, events = Mock(), Mock(), Mock()
+        flight.armed.return_value = False
+        flight.finish.return_value = 'RTL_LANDED'
+        pack = dict(version=2, run_id=str(uuid4()), payload=dict(record=False),
+                    flight=dict(takeoff=dict(height_m=8, pitch_deg=30), finish='RTL', points=points))
+        deps = MissionDeps(Mock(), Mock(return_value=flight), Mock(open=Mock(return_value=camera)), 1, {})
+        context = RunContext(pack, Path('.'), events, {'A': {}, 'B': {}}, {})
+        mission = Mission(context, deps)
+        mission.target = Mock()
+        mission.apply_leg_pose = Mock()
+        mission.photo_at = Mock(side_effect=[MediaActionError('快门超时'), None])
+
+        mission.execute()
+
+        self.assertEqual([args.args[0]['id'] for args in mission.target.call_args_list], ['A', 'B'])
+        self.assertEqual([args.args[:2] for args in mission.apply_leg_pose.call_args_list], [(30, 30), (90, 45), (30, 45)])
+        self.assertIn('MISSED', [args.args[0] for args in events.call_args_list])
+        flight.finish.assert_called_once_with('RTL')
+        self.assertEqual(events.call_args.args[0], 'SUCCEEDED')
+
+
+class RecordingManifestTest(unittest.TestCase):
+    def test_saved_segment_is_identified_and_recovered_after_restart(self):
+        run_id = str(uuid4())
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            attempt = directory / 'recording-000001'
+            attempt.mkdir()
+            (attempt / 'started').write_text('2026-12-22T00:00:00+00:00', encoding='ascii')
+            (attempt / 'segments.csv').write_text('segment_000000.mp4,0.000000,2.200000\n', encoding='ascii')
+            contents = b'video segment'
+            (attempt / 'segment_000000.mp4').write_bytes(contents)
+
+            first, = segments(directory, run_id)
+            self.assertEqual(first['segment_index'], 100000)
+            self.assertEqual(first['sha256'], hashlib.sha256(contents).hexdigest())
+            self.assertEqual(first['duration_s'], 2.2)
+            self.assertEqual((directory / (first['capture_id'] + '.mp4')).read_bytes(), contents)
+            self.assertEqual(list(segments(directory, run_id)), [first])
 
 
 class SegmentDistanceTest(unittest.TestCase):

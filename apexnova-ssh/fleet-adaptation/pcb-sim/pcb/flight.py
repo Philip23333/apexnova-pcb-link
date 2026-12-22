@@ -171,7 +171,7 @@ class Flight:
         self.acks.pop(COMMAND_REPOSITION, None)
         frame = FRAME_GLOBAL_RELATIVE_ALT_INT if point['height_ref'] == 'HOME_RELATIVE' else FRAME_GLOBAL_INT
         self.link.mav.command_int_send(self.system, TARGET_COMPONENT, frame, COMMAND_REPOSITION, 0, 0,
-                                       speed, 0, 0, math.nan,
+                                       speed, 0, 0, point.get('aircraft_heading_deg', math.nan),
                                        round(point['lat'] * COORDINATE_SCALE), round(point['lon'] * COORDINATE_SCALE), point['height_m'])
 
     def finish(self, action):

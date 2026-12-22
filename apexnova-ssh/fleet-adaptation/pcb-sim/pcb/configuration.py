@@ -51,4 +51,5 @@ def load_service(args):
     return SimpleNamespace(photo_retention=config['photo_retention'], photo_chunk_kib=service['photo_chunk_kib'],
                            max_waypoints=max_waypoints, arrival=arrival, vehicle=vehicle,
                            flight=flight, gimbal=gimbal, sitl_port=sitl_port, logging=logging,
-                           data=data, token_file=token_file, host=host, port=http_port, mission=config['mission'])
+                           data=data, token_file=token_file, host=host, port=http_port, mission=config['mission'],
+                           recording=config['recording'])

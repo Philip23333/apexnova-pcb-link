@@ -78,6 +78,9 @@ FIELD_DEFINITIONS = [
     ('photo_retention.keep_days', '已归档副本保留期', '天', 1, 3650, True),
     ('photo_retention.low_space_pct', '低空间告警阈值', '%', 0, 100, False),
     ('photo_retention.sweep_interval_s', '归档清理检查周期', 's', 60, 86400, True),
+    ('recording.segment_s', '本地录像分段时长', 's', 5, 120, True),
+    ('recording.start_wait_s', '启动录像等待上限', 's', 5, 60, True),
+    ('recording.min_free_mib', '录像分区最小保留空间', 'MiB', 32, 65536, True),
     ('mission.segment_window_pct', '定距拍照等待里程占比', '%', 1, 100, False),
     ('mission.pose_request_wait_s', '姿态请求等待', 's', 0.001, 3600, False),
     ('mission.segment_pose_wait_s', '航段姿态等待', 's', 0.001, 3600, False),
@@ -300,6 +303,10 @@ def validate_config(doc, version='current'):
             validate_number(key, at(doc, key), low, high, integer, default)
     if version == 'legacy':
         return
+    recording = doc.get('recording', {})
+    source = recording.get('rtsp_url')
+    if not isinstance(source, str) or (source and not source.startswith('rtsp://')):
+        raise ValueError('recording.rtsp_url 须为本地 RTSP 地址或空字符串')
     recovery = doc['flight'].get('ack_recovery')
     if not isinstance(recovery, dict):
         raise ValueError('flight.ack_recovery 须为 JSON 对象')

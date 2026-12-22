@@ -22,7 +22,7 @@ def number(value, low, high):
 
 
 def validate(pack, device, max_waypoints):
-    if type(pack['version']) is not int or pack['version'] != 1 or pack['device_id'] != device:
+    if type(pack['version']) is not int or pack['version'] not in (1, 2) or pack['device_id'] != device:
         raise ValueError('任务包版本或设备无效')
     if str(UUID(pack['run_id'])) != pack['run_id']:
         raise ValueError('运行 ID 需使用标准 UUID')
@@ -37,10 +37,22 @@ def validate(pack, device, max_waypoints):
         raise ValueError(f'航点数量须在 1 至 {max_waypoints} 之间')
     if (payload['yaw_ref'], payload['pitch_convention']) != ('TRUE_NORTH', 'DOWN_POSITIVE'):
         raise ValueError('吊舱参考系无效')
+    current = pack['version'] == 2
+    if current:
+        if flight['finish'] != 'RTL' or flight.get('failure_finish', 'RTL') != 'RTL':
+            raise ValueError('新版航线统一使用返航')
+        if type(payload['record']) is not bool:
+            raise ValueError('任务录像开关无效')
+        number(takeoff['pitch_deg'], -90, 90)
     ids = [p['id'] for p in points]
     if any(not isinstance(i, str) or not i or len(i) > 32 for i in ids) or len(set(ids)) != len(ids):
         raise ValueError('点位 ID 无效或重复')
     for point in points:
+        if current:
+            if point['height_ref'] != 'HOME_RELATIVE':
+                raise ValueError('新版航点使用相对 HOME 高度')
+            number(point['aircraft_heading_deg'], 0, 359.99)
+            number(point['departure_pitch_deg'], -90, 90)
         number(point['lat'], -89.99, 89.99)
         number(point['lon'], -180, 180)
         number(point['speed_mps'], .3, 8)
@@ -134,7 +146,13 @@ class Segment:
                 return True
             return abs((math.degrees(attitude['yaw']) - heading + 180) % 360 - 180) <= 3
 
-        flight.wait(ready, self.pose_wait_s, '航段机头相对云台稳定' if self.body_frame else '航段航向和云台稳定')
+        deadline = time.monotonic() + self.pose_wait_s
+        while time.monotonic() < deadline:
+            self.mission.check_stop()
+            flight.poll()
+            if ready():
+                return
+        raise MediaActionError('航段机头或云台未稳定')
 
     def track(self, position):
         if self.path:
@@ -189,21 +207,28 @@ class Segment:
         future, context = self.pending
         if not wait and not future.done():
             return
+        if wait and not future.done():
+            self.mission.wait_capture(future, self.capture_wait_s)
         try:
-            if wait and not future.done():
-                self.mission.wait_capture(future, self.capture_wait_s)
             photo = future.result(0)
             position = self.mission.exposure_position(photo)
             actual = next((distance for sample, distance in reversed(self.path) if sample == position), None)
             self.mission.record_capture(photo, dict(context, exposure_position=position, exposure_distance_m=actual))
+        except StopRequested:
+            raise
         except Exception as error:
             self.mission.event('MISSED', **context, reason=str(error))
         self.pending = None
 
     def close(self):
+        if not self.enabled:
+            return
         self.enabled = False
+        progress = self.travel_m
+        if self.timed:
+            progress = time.monotonic() - self.started if self.started is not None else 0
         self.settle(wait=True)
-        while self.index <= int(self.travel_m / self.interval):
+        while self.index <= int(progress / self.interval):
             self.mission.event('MISSED', **self.photo_context(), reason='航段结束时仍未满足拍摄条件')
             self.index += 1
 
@@ -215,6 +240,7 @@ class MissionDeps:
     cameras: CameraFactory
     pose_wait_s: float
     timings: dict
+    recording: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -228,6 +254,10 @@ class RunContext:
 
 
 class StopRequested(RuntimeError):
+    pass
+
+
+class MediaActionError(RuntimeError):
     pass
 
 
@@ -246,14 +276,12 @@ class Mission:
         self.flight = self.camera = None
         self.positions = deque(maxlen=80)
         self.confirmed = []
-        self.missed_photos = 0
-        self.media_failures = 0
+        self.current = self.pack.get('version') == 2
+        self.recording_config = getattr(deps, 'recording', None)
         self.cancelled = context.cancelled
         self.handling_failure = False
 
     def event(self, kind, **details):
-        if kind == 'MISSED':
-            self.missed_photos += 1
         log = getattr(self.flight, 'log', None)
         if log is not None:
             context = {key: details[key] for key in ('point', 'from_point', 'to_point') if key in details}
@@ -295,6 +323,8 @@ class Mission:
         return nearest if abs(nearest['received_at'] - exposure) <= self.timings['exposure_position_max_age_s'] else None
 
     def pose(self, target, context):
+        if self.camera is None:
+            raise MediaActionError('相机通道不可用')
         attitude = self.flight.attitude() if self.flight is not None else None
         if self.camera.requires_attitude and not attitude:
             return None
@@ -306,20 +336,46 @@ class Mission:
             self.pose_action = action_id
             self.pose_stable = False
             self.event('GIMBAL_SETPOINT', action_id=action_id, target=angles, **context)
-        future = self.camera.executor.submit(self.camera.request, op='pose', target=angles,
-                                             attitude=attitude, action_id=action_id)
-        pose = future.result(self.timings['pose_request_wait_s'])
+        future = self.submit_camera(op='pose', target=angles, attitude=attitude, action_id=action_id)
+        pose = self.media_result(future, self.timings['pose_request_wait_s'])
         if pose and pose['stable'] and not self.pose_stable:
             self.pose_stable = True
             self.event('GIMBAL_STABLE', action_id=action_id, target=angles, pose=pose, **context)
         return pose
 
+    @staticmethod
+    def media_result(future, timeout=None):
+        try:
+            return future.result(timeout)
+        except Exception as error:
+            raise MediaActionError(str(error) or type(error).__name__) from error
+
+    def apply_leg_pose(self, pitch, heading, context):
+        target = dict(body_yaw_deg=0, yaw_deg=heading, pitch_deg=pitch)
+        deadline = time.monotonic() + self.pose_wait_s
+        try:
+            while time.monotonic() < deadline:
+                self.check_stop()
+                self.flight.poll(.05)
+                self.flight.guided()
+                pose = self.pose(target, context)
+                if pose and pose['stable']:
+                    return
+            raise MediaActionError('航段云台姿态未到位')
+        except MediaActionError as error:
+            self.event('GIMBAL_FAILED', **context, reason=str(error))
+
     def capture(self, context, pose):
         capture_id = str(uuid5(UUID(self.pack['run_id']), json.dumps(context, sort_keys=True)))
         event_type = self.camera.shutter_event
         self.event(event_type, capture_id=capture_id, **context, position=self.sample() if self.flight is not None else None)
-        return self.camera.executor.submit(self.camera.request, op='capture', capture_id=capture_id,
-                                           pose=pose, context=context)
+        return self.submit_camera(op='capture', capture_id=capture_id, pose=pose, context=context)
+
+    def submit_camera(self, **request):
+        try:
+            return self.camera.executor.submit(self.camera.request, **request)
+        except RuntimeError as error:
+            raise MediaActionError(str(error)) from error
 
     def record_capture(self, photo, context):
         if self.camera.deferred_media:
@@ -336,7 +392,6 @@ class Mission:
                     self.flight.poll(.05)
                 self.event('PHOTO', **context, **future.result())
             except Exception as error:
-                self.media_failures += 1
                 self.event('MEDIA_FAILED', **context, **photo, reason=str(error) or type(error).__name__)
         self.confirmed.clear()
 
@@ -344,6 +399,7 @@ class Mission:
         deadline = time.monotonic() + seconds
         while not pending.done() and time.monotonic() < deadline:
             self.flight.poll(.05)
+            self.flight.guided()
             self.sample()
 
     def target(self, point, segment, budget=None):
@@ -375,14 +431,17 @@ class Mission:
                 before = (horizontal, vertical)
                 if segment and not budget['attempts']:
                     segment.track(position)
+                    if segment.timed:
+                        segment.started = time.monotonic()
                 if getattr(flight, 'log', None) is not None:
                     flight.log.action_id = str(uuid5(UUID(self.pack['run_id']),
                                                     json.dumps({'point': point['id']}, sort_keys=True)))
                 heading_fields = {}
-                if getattr(flight, 'heading_in_reposition', False):
+                heading = point.get('aircraft_heading_deg')
+                if heading is None and getattr(flight, 'heading_in_reposition', False):
                     heading = self.singles.get(point['id'], {}).get('aircraft_heading_deg')
-                    if heading is not None:
-                        heading_fields['aircraft_heading_deg'] = heading
+                if heading is not None:
+                    heading_fields['aircraft_heading_deg'] = heading
                 flight.reposition(dict(point, **heading_fields) if heading_fields else point, next_speed)
                 budget['attempts'] += 1
                 sent, ack, stable, stationary = time.monotonic(), (0 if getattr(flight, 'point_recovered', False) else None), None, None
@@ -397,7 +456,11 @@ class Mission:
             stopped = arrival.stopped(position)
             inner = arrival.within_inner(horizontal, vertical) and stopped
             if segment and not inner:
-                segment.advance(position)
+                try:
+                    segment.advance(position)
+                except MediaActionError as error:
+                    self.event('MISSED', **segment.photo_context(), reason=str(error))
+                    segment.index += 1
             if position['sample'] == last_sample:
                 continue
             last_sample = position['sample']
@@ -427,8 +490,10 @@ class Mission:
         target = self.singles[point['id']]
         deadline = time.monotonic() + self.pose_wait_s
         context = {'point': point['id']}
-        heading = target.get('aircraft_heading_deg')
-        heading_in_reposition = getattr(self.flight, 'heading_in_reposition', False)
+        if self.camera is None:
+            raise MediaActionError('相机通道不可用')
+        heading = point.get('aircraft_heading_deg', target.get('aircraft_heading_deg'))
+        heading_in_reposition = 'aircraft_heading_deg' in point or getattr(self.flight, 'heading_in_reposition', False)
         heading_sent = False
         heading_stable_since = None
         last_sample = None
@@ -485,47 +550,80 @@ class Mission:
             confirmation_wait_s = self.camera.confirmation_wait_s
             self.wait_capture(pending, confirmation_wait_s)
             if not pending.done():
-                raise RuntimeError(f'{point["id"]} 等待成片确认超时（{confirmation_wait_s} 秒）')
-            photo = pending.result()
+                raise MediaActionError(f'{point["id"]} 等待成片确认超时（{confirmation_wait_s} 秒）')
+            photo = self.media_result(pending)
             self.record_capture(photo, dict(context, exposure_position=self.exposure_position(photo)))
             return
-        raise RuntimeError(f'{point["id"]} 云台或飞机未稳定')
+        raise MediaActionError(f'{point["id"]} 云台或机头航向未稳定')
 
     def execute(self):
         flight_config = self.pack['flight']
         owns_flight = False
+        prepared_ground = False
+        recording = None
         try:
             self.check_stop()
             self.flight = self.open_flight()
             if self.flight.armed() is not False:
                 raise RuntimeError('已有飞行任务或飞控状态未知')
-            self.camera = self.cameras.open(self.directory, self.event)
+            prepared_ground = True
+            try:
+                self.camera = self.cameras.open(self.directory, self.event)
+            except (OSError, RuntimeError) as error:
+                self.event('CAMERA_FAILED', reason=str(error))
             self.event('ACCEPTED')
             self.check_stop()
+            if self.pack['payload'].get('record'):
+                from .recording import Recording
+                recording = Recording(self.recording_config or {}, self.directory, self.pack['run_id'], self.write_event)
+                recording.start()
+                self.check_stop()
             self.event('TAKEOFF')
             owns_flight = True
             self.flight.takeoff(flight_config['takeoff']['height_m'])
+            points = flight_config['points']
+            if self.current:
+                self.apply_leg_pose(flight_config['takeoff']['pitch_deg'],
+                                    points[0]['aircraft_heading_deg'], dict(to_point=points[0]['id']))
             prior = None
-            for point in flight_config['points']:
+            for index, point in enumerate(points):
                 self.check_stop()
                 segment = None
                 if prior and (action := self.segments.get((prior['id'], point['id']))):
                     pose = action['pose'] if 'pose' in action else self.singles[action['pose_from']]
                     timed = action['type'] == 'TIME'
                     interval = action['interval_s'] if timed else action['interval_m']
-                    segment = Segment(self, prior, point, interval, pose,
-                                      max(self.timings['segment_pose_wait_s'], self.pose_wait_s),
-                                      self.camera.confirmation_wait_s,
-                                      window_pct=self.timings['segment_window_pct'], timed=timed)
+                    if self.camera is None:
+                        self.event('MISSED', from_point=prior['id'], to_point=point['id'], reason='相机通道不可用')
+                    else:
+                        segment = Segment(self, prior, point, interval, pose,
+                                          max(self.timings['segment_pose_wait_s'], self.pose_wait_s),
+                                          self.camera.confirmation_wait_s,
+                                          window_pct=self.timings['segment_window_pct'], timed=timed)
                 try:
-                    if segment:
-                        segment.prepare()
+                    if segment and not self.current:
+                        try:
+                            segment.prepare()
+                        except MediaActionError as error:
+                            self.event('MISSED', **segment.action, reason=str(error))
+                            segment = None
                     budget = self.target(point, segment)
-                finally:
-                    if segment:
-                        segment.close()
+                except Exception:
+                    if segment and segment.pending:
+                        segment.pending[0].cancel()
+                    raise
+                if segment:
+                    segment.close()
                 if point['id'] in self.singles:
-                    self.photo_at(point, budget)
+                    try:
+                        self.photo_at(point, budget)
+                    except MediaActionError as error:
+                        self.event('MISSED', point=point['id'], reason=str(error))
+                if self.current:
+                    following = points[index + 1] if index + 1 < len(points) else None
+                    context = dict(from_point=point['id'], to_point=following['id'] if following else 'RTL')
+                    self.apply_leg_pose(point['departure_pitch_deg'],
+                                        (following or point)['aircraft_heading_deg'], context)
                 until = time.monotonic() + point.get('hold_s', 0)
                 while time.monotonic() < until:
                     self.check_stop()
@@ -534,14 +632,11 @@ class Mission:
                 prior = point
             self.event('FINISHING', action=flight_config['finish'])
             result = self.flight.finish(flight_config['finish'])
+            if recording:
+                recording.stop()
             if self.confirmed:
                 self.fetch_photos()
-            if self.missed_photos:
-                self.event('FAILED', reason=f'航段照片缺失 {self.missed_photos} 张', flight_result=result)
-            elif self.media_failures:
-                self.event('FAILED', reason=f'C12 原图回传失败 {self.media_failures} 张', flight_result=result)
-            else:
-                self.event('SUCCEEDED', flight_result=result)
+            self.event('SUCCEEDED', flight_result=result)
         except Exception as error:
             self.handling_failure = True
             result = self.flight.mode() if self.flight else None
@@ -556,10 +651,13 @@ class Mission:
                 except Exception as finish_error:
                     result = 'RECOVERY_UNCONFIRMED' if abort else result
                     self.event('FINISH_FAILED', reason=str(finish_error), flight_result=result)
+            if recording:
+                recording.stop()
             if self.confirmed:
                 self.fetch_photos()
-            self.event('FAILED', reason=str(error), flight_result=result,
-                       stop_confirmed=isinstance(error, StopRequested) and (not owns_flight or result == 'GROUND_LOCKED' or str(result).endswith('_LANDED')))
+            flight_finished = (not owns_flight and prepared_ground) or result == 'GROUND_LOCKED' or str(result).endswith('_LANDED')
+            self.event('FAILED', reason=str(error), flight_result=result, flight_finished=flight_finished,
+                       stop_confirmed=isinstance(error, StopRequested) and flight_finished)
         finally:
             if self.camera:
                 self.camera.close()
