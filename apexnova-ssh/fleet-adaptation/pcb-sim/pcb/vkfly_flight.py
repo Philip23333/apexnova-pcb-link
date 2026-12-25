@@ -109,15 +109,15 @@ class VKFlyFlight(VKFlyState):
         finally:
             self.recovery_telemetry = False
 
-    def message(self, name, limit=2):
+    def message(self, name, limit=2, *, gps_id=None):
         if self.recovery_telemetry:
             if name == 'SYS_STATUS':
                 return super().message(name, limit, recovery=True)
             if name == 'GLOBAL_POSITION_INT':
                 return super().message(name, self.recovery['position_max_age_s'], recovery=True)
             if name in ('HEARTBEAT', 'GPS_INPUT', 'POSITION_TARGET_GLOBAL_INT'):
-                return super().message(name, self.recovery['other_max_age_s'], recovery=True)
-        return super().message(name, limit)
+                return super().message(name, self.recovery['other_max_age_s'], recovery=True, gps_id=gps_id)
+        return super().message(name, limit, gps_id=gps_id)
 
     def _after(self, name, max_age=2):
         msg = self.message(name, max_age)

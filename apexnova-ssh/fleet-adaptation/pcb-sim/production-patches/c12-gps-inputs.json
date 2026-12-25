@@ -1,0 +1,8 @@
+{
+  "flight": {
+    "j14": {
+      "_说明_gps_input_ids": "GPS_INPUT 实例优先顺序，首个有效定位用于任务校验",
+      "gps_input_ids": [1, 2]
+    }
+  }
+}

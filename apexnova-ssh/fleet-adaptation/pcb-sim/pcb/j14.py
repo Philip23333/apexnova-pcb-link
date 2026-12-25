@@ -16,6 +16,12 @@ MAX_STATUS_BYTES = 64 * 1024
 class J14Telemetry:
     def __init__(self, config):
         self.config = config
+        gps_input_ids = config.get('gps_input_ids', [])
+        if (not isinstance(gps_input_ids, list)
+                or any(type(instance) is not int or not 0 <= instance <= 255 for instance in gps_input_ids)
+                or len(gps_input_ids) != len(set(gps_input_ids))):
+            raise ValueError('flight.j14.gps_input_ids 须为不重复的 GPS 实例编号列表（0–255）')
+        self.gps_input_ids = tuple(gps_input_ids)
         self.command_lock = threading.Lock()
 
     def command(self, request):
@@ -69,7 +75,8 @@ class J14Telemetry:
         result = dict(enabled=self.config['enabled'], connected=False, state='disabled',
                       source='NJ535S / J14', socket=str(self.config['socket']),
                       max_age_s=self.config['max_age_s'],
-                      checked_at=datetime.now(timezone.utc).isoformat(), messages={})
+                      checked_at=datetime.now(timezone.utc).isoformat(), messages={},
+                      gps_input_ids=self.gps_input_ids, gps_inputs={})
         if not self.config['enabled']:
             return result
         try:
@@ -86,16 +93,23 @@ class J14Telemetry:
                     or not isinstance(status.get('latest'), dict)):
                 raise ValueError('J14 状态报文无效')
             now = time.monotonic_ns()
-            messages = {}
-            for name, record in status['latest'].items():
+            def sample(record):
                 if not isinstance(record, dict) or (record.get('sys'), record.get('comp')) != (1, 1):
-                    continue
+                    return None
                 tick = record.get('rx_monotonic_ns')
                 if type(tick) is not int or tick < 0 or tick > now:
-                    continue
+                    return None
                 age = (now - tick) / 1_000_000_000
-                messages[name] = dict(data=record, age_s=round(age, 3),
-                                      fresh=age <= self.config['max_age_s'])
+                return dict(data=record, age_s=round(age, 3), fresh=age <= self.config['max_age_s'])
+
+            messages = {name: reading for name, record in status['latest'].items()
+                        if (reading := sample(record)) is not None}
+            gps_inputs = status.get('gps_inputs')
+            if isinstance(gps_inputs, dict):
+                for record in gps_inputs.values():
+                    reading = sample(record)
+                    if reading and record.get('msg') == 'GPS_INPUT' and type(record.get('gps_id')) is int:
+                        result['gps_inputs'][record['gps_id']] = reading
             heartbeat = messages.get('HEARTBEAT', {})
             connected = status.get('rx_mode') == 'sampling' and heartbeat.get('fresh', False)
             result.update(connected=connected, state='connected' if connected else 'stale',

@@ -65,6 +65,21 @@ class J14TelemetryTest(TestCase):
         self.assertIsNone(result['values']['roll_deg'])
         self.assertFalse(result['messages']['ATTITUDE']['fresh'])
 
+    def test_gps_snapshot_keeps_instances_separate_from_last_frame(self):
+        self.config['gps_input_ids'] = [1, 2]
+        records = {
+            str(gps_id): dict(msg='GPS_INPUT', gps_id=gps_id, fix_type=fix, sys=1, comp=1,
+                              rx_monotonic_ns=self.tick, check_status='VALID')
+            for gps_id, fix in [(0, 0), (1, 3), (2, 3)]
+        }
+        self.status['latest']['GPS_INPUT'] = records['0']
+        self.status['gps_inputs'] = records
+        result = self.read()
+        self.assertEqual(result['gps_input_ids'], (1, 2))
+        self.assertEqual(result['messages']['GPS_INPUT']['data']['fix_type'], 0)
+        for gps_id in (1, 2):
+            self.assertEqual(result['gps_inputs'][gps_id]['data'], records[str(gps_id)])
+
     def test_old_or_wrong_source_heartbeat_cannot_show_connected(self):
         self.status['latest']['HEARTBEAT']['sys'] = 2
         self.assertFalse(self.read()['connected'])

@@ -1,0 +1,27 @@
+--- a/j14_service.py
++++ b/j14_service.py
+@@ -129,6 +129,7 @@
+         self.counts = Counter()
+         self.telemetry = Counter()
+         self.latest = {}
++        self.gps_inputs = {}
+         self.heartbeat = None
+         self.receiver = None
+         self.buffer = bytearray()
+@@ -164,6 +165,7 @@
+             "tx_timing_warnings": self.counts["tx_timing_warnings"],
+             "last_exchange": self.last_exchange,
+             "last_query_reply": self.last_response, "last_tx_check": self.last_tx_check, "latest": self.latest,
++            "gps_inputs": self.gps_inputs,
+         }
+ 
+     def close_client(self, conn):
+@@ -320,6 +322,8 @@
+         name = rec["msg"]
+         self.telemetry[name] += 1
+         self.latest[name] = rec
++        if name == "GPS_INPUT" and type(rec.get("gps_id")) is int:
++            self.gps_inputs[rec["gps_id"]] = rec
+         if name == "HEARTBEAT":
+             self.heartbeat = rec
+         pending = self.pending

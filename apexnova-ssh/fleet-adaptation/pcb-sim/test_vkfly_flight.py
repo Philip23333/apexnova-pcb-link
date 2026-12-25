@@ -94,6 +94,32 @@ class TestVKFly(TestCase):
             with self.assertRaisesRegex(RuntimeError, '系统状态'):
                 self.flight.check_navigation()
 
+    def test_gps_input_prefers_primary_and_checks_backup_independently(self):
+        snapshot = self.flight.snapshot
+        now = time.monotonic_ns()
+        gps = snapshot['messages']['GPS_INPUT']
+        gps['data'].update(gps_id=0, fix_type=0)
+        snapshot.update(gps_input_ids=(1, 2), gps_inputs={
+            gps_id: dict(gps, data=dict(gps['data'], gps_id=gps_id, fix_type=3,
+                                       rx_monotonic_ns=now + (gps_id - 2) * 10_000_000))
+            for gps_id in (1, 2)
+        })
+        primary = snapshot['gps_inputs'][1]['data']
+        backup = snapshot['gps_inputs'][2]['data']
+        with patch('pcb.vkfly_state.time.monotonic_ns', return_value=now):
+            self.flight.check_navigation()
+            self.assertEqual(self.flight.gps_input()['gps_id'], 1)
+            primary['fix_type'] = 0
+            self.flight.check_navigation()
+            self.assertEqual(self.flight.gps_input()['gps_id'], 2)
+            primary['fix_type'] = 3
+            primary['rx_monotonic_ns'] = now - 2_001_000_000
+            with self.flight._recovery_telemetry_limits():
+                self.assertEqual(self.flight.gps_input()['gps_id'], 1)
+            backup['check_status'] = 'INVALID'
+            with self.assertRaisesRegex(RuntimeError, 'GPS_INPUT 实例 1, 2'):
+                self.flight.check_navigation()
+
     def test_recovery_telemetry_uses_configured_age_and_send_time(self):
         now = time.monotonic_ns()
         self.flight.sent_ns = now - 4_000_000_000

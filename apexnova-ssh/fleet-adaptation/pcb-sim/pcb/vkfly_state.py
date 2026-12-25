@@ -25,13 +25,16 @@ class VKFlyState:
             time.sleep(timeout)
         self.snapshot = self.telemetry.snapshot()
 
-    def message(self, name, limit=2, *, recovery=False):
+    def message(self, name, limit=2, *, recovery=False, gps_id=None):
         if recovery:
             if self.snapshot.get('rx_mode') != 'sampling':
                 return None
         elif self.snapshot.get('connected') is not True:
             return None
-        msg = self.snapshot['messages'].get(name, {})
+        if gps_id is None:
+            msg = self.snapshot['messages'].get(name, {})
+        else:
+            msg = self.snapshot.get('gps_inputs', {}).get(gps_id, {})
         data = msg.get('data', {})
         tick = data.get('rx_monotonic_ns')
         if ((not recovery and not msg.get('fresh')) or data.get('check_status') != 'VALID'
@@ -51,10 +54,17 @@ class VKFlyState:
     def mode(self):
         return MODES.get((self.heartbeat() or {}).get('custom_mode'))
 
+    def gps_input(self):
+        limit = self.timing['gps_max_age_s']
+        for gps_id in self.snapshot.get('gps_input_ids') or (None,):
+            gps = self.message('GPS_INPUT', limit, gps_id=gps_id)
+            if gps and gps.get('fix_type') in (3, 4, 5, 6):
+                return gps
+        return None
+
     def position(self):
         p = self.message('GLOBAL_POSITION_INT', self.timing['position_max_age_s'])
-        gps = self.message('GPS_INPUT', self.timing['gps_max_age_s'])
-        if not p or not gps or gps.get('fix_type') not in (3, 4, 5, 6):
+        if not p or not self.gps_input():
             return None
         if any(type(p.get(k)) is not int for k in ('lat', 'lon', 'alt', 'relative_alt', 'vx', 'vy', 'vz', 'time_boot_ms')):
             return None
@@ -76,8 +86,14 @@ class VKFlyState:
         status = self.message('SYS_STATUS', self.timing['sys_status_max_age_s'])
         if not status or status.get('errors_count1') != 0 or status.get('errors_count2') != 0:
             raise RuntimeError('VKFly 系统状态过期或存在故障码')
-        if not self.position() or not self.attitude():
-            raise RuntimeError('VKFly 定位或姿态不可用')
+        if not self.position():
+            if not self.gps_input():
+                instances = self.snapshot.get('gps_input_ids')
+                labels = ', '.join(map(str, instances)) if instances else '未指定'
+                raise RuntimeError(f'VKFly 定位或姿态不可用：GPS_INPUT 实例 {labels} 无新鲜有效的 3D 定位')
+            raise RuntimeError('VKFly 定位或姿态不可用：GLOBAL_POSITION_INT 过期或无效')
+        if not self.attitude():
+            raise RuntimeError('VKFly 定位或姿态不可用：ATTITUDE 过期或无效')
 
     def check_ground(self):
         if self.armed() is not False or self.heartbeat().get('system_status') != 3:
