@@ -19,8 +19,7 @@ def remote_source():
     model = REMOTE_SOURCE.parent.parent / 'pcb' / 'config_model.py'
     from pcb.config_model import defaults
     bundled = json.dumps(defaults(), ensure_ascii=False)
-    model_source = model.read_text(encoding='utf-8-sig').replace(
-        "DEFAULTS_FILE = files(__package__).joinpath('defaults.json')", "DEFAULTS_FILE = None")
+    model_source = model.read_text(encoding='utf-8-sig')
     observer_source = REMOTE_SOURCE.read_text(encoding='utf-8-sig').replace(
         'from pcb.config_model import ', 'from config_model import ')
     bootstrap = ("import sys,types\n"

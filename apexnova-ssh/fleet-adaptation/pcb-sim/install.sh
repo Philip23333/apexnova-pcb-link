@@ -27,13 +27,22 @@ for package in pcb pcb_board tools; do
     install -d "$target/$package"
     install -m 644 "$root"/pcb-sim/"$package"/*.py "$target/$package"
 done
-install -m 644 "$root/pcb-sim/pcb/defaults.json" "$root/pcb-sim/pcb/logging.json" "$target/pcb/"
+install -d "$target/pcb/presets"
+install -m 644 "$root"/pcb-sim/pcb/presets/*.json "$target/pcb/presets/"
 install -m 644 "$root/pcb-sim/pcb_board/j14_messages.json" "$target/pcb_board/j14_messages.json"
-if [[ ! -e "$target/config.json" ]]; then
-    install -m 644 "$root/pcb-sim/config.json" "$target/config.json"
-fi
-if [[ ! -e "$target/logging.json" ]]; then
-    install -m 644 "$root/pcb-sim/logging.json" "$target/logging.json"
+profile=conf/task-scheduler.json
+if [[ -f "$target/config.json" && ! -f "$target/$profile" ]]; then
+    profile=config.json # Existing installations keep their explicit legacy profile until migrated.
+else
+    install -d "$target/conf"
+    install -m 644 "$root/pcb-sim/conf/README.md" "$target/conf/README.md"
+    install -d "$target/conf/examples/c12"
+    install -m 644 "$root"/pcb-sim/conf/examples/c12/*.json "$target/conf/examples/c12/"
+    for module in task-scheduler waypoint-execution scheduler-logging; do
+        if [[ ! -e "$target/conf/$module.json" ]]; then
+            install -m 644 "$root/pcb-sim/conf/$module.json" "$target/conf/$module.json"
+        fi
+    done
 fi
 install -m 644 "$root"/pcb-sim/*.py "$target"
 install -d "$HOME/.config/systemd/user"
@@ -42,7 +51,7 @@ cat > "$HOME/.config/systemd/user/apexnova-pcb-sim.service" <<EOF
 Description=PCB mission scheduler for ArduCopter SITL
 
 [Service]
-ExecStart=/usr/bin/docker exec -e GZ_PARTITION=stage-ardupilot-server-20261102 -e GZ_IP=127.0.0.1 $container $inside/venv/bin/python -u $inside/pcb-sim/server.py --config $inside/pcb-sim/config.json$legacy_args
+ExecStart=/usr/bin/docker exec -e GZ_PARTITION=stage-ardupilot-server-20261102 -e GZ_IP=127.0.0.1 $container $inside/venv/bin/python -u $inside/pcb-sim/server.py --config $inside/pcb-sim/$profile$legacy_args
 Restart=always
 RestartSec=3
 ExecStop=/usr/bin/docker exec $container pkill -TERM -f ^$inside/venv/bin/python\\ -u\\ $inside/pcb-sim/server.py

@@ -4,16 +4,20 @@
 
 `pcb/` 包含调度、飞控、相机适配、共用协议和日志模块。`pcb_board/` 包含 C12 板端代理与原图 FTP 下载。`tools/` 包含维护诊断工具与远端数据处理器。根目录的原有 Python 入口继续支持既有命令和 systemd 配置。
 
+## 当前任务通路
+
+1. 天枢通过 `POST /api/v1/customer/drone-tasks/{id}/runs` 创建真实运行，编译并保存冻结航线的 `mission_pack` v2。
+2. Prime 转发 `pcb.run.submit`。PCB 核对包内 `run_id`、`device_id`，记录排队后执行逐点飞行、到点单拍、沿途定时或定距拍摄、可选任务录像及返航。相同运行 ID 和任务包返回原运行，内容冲突时返回 `409`。
+3. PCB 在控制通道发送 `pcb.run.event` 通知，并用 `pcb.run.snapshot` 响应同一运行的 `pcb.run.query`，回传飞行状态、事件及媒体清单。数据通道按 `capture_id` 分块读取原图或录像。API 完成校验和入库后回传归档确认。
+4. API 提交响应丢失时查询原 `run_id`。现场使用 `GET /api/v1/customer/drone-tasks/runs/{runId}` 查看 `dispatchStage`、`phase`、`photoArchive` 和 `recordingArchive`。状态与接口详见 [天枢 API 任务通路](https://github.com/jieduanzhe/apexnova-tianshu-api/blob/master/docs/inspection-airway-drone-link.md)。
+
+J14 和 VKFly 的遥测及 MAVLink 指令属于 PCB 到飞控的板端协议，见 [板端协议与日志](#socket-协议与日志)。早期 SITL 尾航点写入、回读和 `44062` 见 [历史 SITL 适配](../README.md#历史-sitl-航线装订回读和启动)。
+
 ## 配置
 
-| 作用 | 带中文说明、范围的完整默认值 | 现场覆盖文件 |
-| --- | --- | --- |
-| 任务服务、飞行行为、到点、云台与调度 | [pcb/defaults.json](pcb/defaults.json) | [config.json](config.json) |
-| 日志采样、缓存、批量上传、重试与板内转发 | [pcb/logging.json](pcb/logging.json) | [logging.json](logging.json) |
+新版现场配置和迁移步骤见 [配置入口](conf/README.md)。`pcb/presets/` 提供调度、航点执行和日志的基础值、中文字段说明和取值范围；`conf/` 中对应文件只填写现场覆盖。照片和录像共用媒体策略，录像 RTSP 取流与 Prime 接入各用独立文件。
 
-现场文件只填写需要调整的字段。`_说明_字段名` 是 JSON 内的中文注释，方括号包含端点，圆括号排除端点。数值限制来自 `pcb/config_model.py`，表示程序接受的范围。调度器启动时依次读取包内默认值、现场 `config.json` 和同目录 `logging.json`。旧版 `config.json` 内的 `logging` 仍可读取，独立文件按字段优先，`message_windows_ms` 整表覆盖。独立文件直接写字段，例如 `{"idle_window_ms": 5000, "flush_ms": 2000}`。观测台将日志参数写入独立文件，重启对应进程后生效。
-
-`service.data`、`service.token_file`、`flight.runtime_file`、`logging.spool`、`logging.device_token_file` 和 `gimbal.c12.socket` 的相对路径均以现场配置文件所在目录为基准。命令行显式路径按启动时工作目录解析。命令行设备、端口和监听地址覆盖配置后执行校验。
+`service.data`、`service.token_file`、`flight.runtime_file`、`logging.spool`、`logging.device_token_file` 和本地套接字的相对路径仍以 `pcb-sim/` 为基准。命令行显式路径按启动时工作目录解析；命令行设备、端口和监听地址覆盖后执行校验。
 
 观测台与调度器共用有效配置和校验。观测台继续识别 legacy、hybrid 和 current 的编辑能力，hybrid 保存到点参数时写出完整 arrival 小节。调度器使用 current。观测台通过 SSH 一并发送数据处理器、共用配置代码和默认值，远端无需安装观测工具依赖。
 
@@ -24,12 +28,12 @@
 ## 启动与安装
 
 ```sh
-python3 server.py --config /path/to/config.json
+python3 server.py --config /path/to/pcb-sim/conf/task-scheduler.json
 ```
 
-`install.sh` 安装三个包和默认值。仿真相机子进程通过根目录 `payload.py` 进入包内实现。
+`install.sh` 安装三个包和 `pcb/presets/`；既有仿真实例若仍使用旧配置，则保留原入口，直到显式迁移。仿真相机子进程通过根目录 `payload.py` 进入包内实现。
 
-板端代理目录 `/opt/apexnova/pcb-c12/` 需安装 `pcb/`、`pcb_board/` 和根目录 `c12_board_agent.py`。`pcb/` 需要包含 `defaults.json` 和 `logging.json`。代理在 `pcb-task.json` 的 `logging` 中填写设备编号和独占缓存路径，并读取该目录下的 `logging.json` 覆盖项。代理 systemd 覆盖文件为 `c12-board-agent.service.conf`。生产包继续从 `/home/neardi/c12-platform/app` 导入，所用解释器需有原生产依赖。
+板端代理目录 `/opt/apexnova/pcb-c12/` 需安装 `pcb/`、`pcb_board/` 和根目录 `c12_board_agent.py`。`pcb/` 需要包含完整的 `presets/`。代理在 `pcb-task.json` 的 `logging` 中填写设备编号和独占缓存路径，并读取该目录下的 `logging.json` 覆盖项。代理 systemd 覆盖文件为 `c12-board-agent.service.conf`。生产包继续从 `/home/neardi/c12-platform/app` 导入，所用解释器需有原生产依赖。
 
 ## 生产驱动扩展
 
@@ -46,7 +50,7 @@ python3 production-patches/apply.py /path/to/c12-platform/app
 
 真实 NJ535S 遥测通过现有 `j14-gpio.service` 接入。现场配置设置 `flight.j14.enabled=true`，Socket 默认 `/run/j14-gpio/control.sock`。调度器通过经过任务令牌认证的 `GET /telemetry` 读取 J14 状态，观测台的“真实飞控”页面显示心跳、姿态、相对高度、系统状态与消息计数。每条消息按单独时间戳判断新鲜度，过期数值显示为空。VKFly 电压按厂家厘伏单位换算，剩余电量未知时保留未知。
 
-`flight.j14.request_timeout_s` 控制状态读取超时，`flight.j14.max_age_s` 控制新鲜度。J14 Socket 的相对路径以现场配置目录为基准。观测页同步显示 `flight.mode` 对应的任务飞控来源。真实飞行任务控制仍由现有入口校验，遥测显示通过 `status` 查询完成。
+`flight.j14.request_timeout_s` 控制状态读取超时，`flight.j14.max_age_s` 控制新鲜度。J14 Socket 的相对路径以现场配置目录为基准。观测页同步显示 `flight.mode` 对应的任务飞控来源。板端调度器执行已接收任务包中的飞行动作，遥测显示通过 `status` 查询完成。
 
 无版本请求保持原报文格式。新客户端在新连接上发送无控制副作用的 `negotiate`，当前支持版本 1，旧代理返回已知的不支持错误后继续使用原报文。未知显式版本拒绝执行。
 

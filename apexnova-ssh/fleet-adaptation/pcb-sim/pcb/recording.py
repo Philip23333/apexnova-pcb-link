@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid5
+from .media_storage import SpaceLimit
 
 
 def now():
@@ -48,18 +49,25 @@ def segments(directory, run_id):
 
 
 class Recording:
-    def __init__(self, config, directory, run_id, event):
+    def __init__(self, config, directory, run_id, event, storage=None):
         self.config, self.directory, self.run_id, self.event = config, directory, run_id, event
+        self.storage = storage
         self.ready, self.stopping = threading.Event(), threading.Event()
         self.worker = threading.Thread(target=self.run, name='mission-recording', daemon=True)
 
     def space(self):
+        if self.storage:
+            try:
+                self.storage.check_write('video')
+                return True
+            except SpaceLimit:
+                return False
         return shutil.disk_usage(self.directory).free >= self.config['min_free_mib'] * 1024 * 1024
 
     def start(self):
         if not available(self.config):
             raise RuntimeError('PCB 录像需要配置本地 RTSP 视频源并安装 FFmpeg')
-        if not self.space():
+        if not self.storage and not self.space():
             raise RuntimeError('PCB 本地录像空间不足')
         self.worker.start()
         if not self.ready.wait(self.config['start_wait_s']):
@@ -75,6 +83,10 @@ class Recording:
         attempt, gap = 0, None
         while not self.stopping.is_set():
             if not self.space():
+                if self.storage and not self.ready.is_set():
+                    self.event('RECORDING_GAP', reason='PCB 任务媒体配额或分区保留空间不足')
+                    self.ready.set()  # Storage exhaustion skips this recording, not the flight.
+                    return
                 if self.ready.is_set() and gap is None:
                     gap = (now(), 'PCB 本地录像空间不足')
                 self.stopping.wait(1)
@@ -83,6 +95,10 @@ class Recording:
                 begin, gap = self.record(attempt, gap)
                 if not self.stopping.is_set() and self.ready.is_set() and gap is None:
                     gap = (begin, 'C12 视频流中断')
+            except SpaceLimit as error:
+                self.event('RECORDING_GAP', reason=str(error))
+                self.ready.set()
+                return
             except OSError as error:
                 if self.ready.is_set() and gap is None:
                     gap = (now(), f'录像文件或进程异常 ({type(error).__name__})')
@@ -117,6 +133,8 @@ class Recording:
                 waiting_since = time.monotonic()
                 while process.poll() is None and not self.stopping.wait(.25):
                     if not self.space():
+                        if self.storage and not self.ready.is_set():
+                            raise SpaceLimit('PCB 任务媒体配额或分区保留空间不足')
                         gap = gap or (last_frame, 'PCB 本地录像空间不足')
                         break
                     if progress.is_file():

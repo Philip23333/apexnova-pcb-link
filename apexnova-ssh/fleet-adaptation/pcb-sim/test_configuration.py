@@ -176,9 +176,12 @@ class SharedConfigurationTest(TestCase):
                     self.assertRegex(notes[prefix + key], '[一-龥]')
 
         package = Path(__file__).parent / 'pcb'
-        collect(json.loads((package / 'defaults.json').read_text(encoding='utf-8')), '')
-        collect(json.loads((package / 'logging.json').read_text(encoding='utf-8')), 'logging.')
+        for module in ('task-scheduler', 'waypoint-execution', 'scheduler-logging'):
+            collect(json.loads((package / f'presets/{module}.json').read_text(encoding='utf-8')),
+                    'logging.' if module == 'scheduler-logging' else '')
         for key, _, unit, low, high, integer, _ in FIELDS:
+            if key.startswith(('photo_retention.', 'recording.')):  # Legacy-only settings.
+                continue
             name = key.rsplit('.', 1)[0] if key.endswith(('.0', '.1')) else key
             lower, upper = exclusive_bounds(key, integer)
             left = '(' if lower else '['

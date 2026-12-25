@@ -130,10 +130,9 @@ def publish(socket, device_id, key, telemetry, dashboard=None):
         time.sleep(4)
 
 
-def start_telemetry(path, telemetry, dashboard=None):
+def start_telemetry(config, telemetry, dashboard=None):
     from websocket import create_connection, WebSocketException
 
-    config = json.loads(path.read_text(encoding='utf-8'))
     device_id = config['device_id']
     key = bytes.fromhex(config['key'])
     if not re.fullmatch('[A-Za-z0-9_-]{1,64}', device_id) or len(key) != 32:

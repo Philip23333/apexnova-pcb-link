@@ -13,16 +13,6 @@
     "_说明_token_file": "任务认证令牌文件，非空文件路径",
     "token_file": "token"
   },
-  "recording": {
-    "_说明_rtsp_url": "板端可直连的 C12 RTSP 视频源。留空时不提供任务录像。",
-    "rtsp_url": "",
-    "_说明_segment_s": "写盘视频分段时长，整数 [5, 120] s。",
-    "segment_s": 30,
-    "_说明_start_wait_s": "起飞前从打开录像进程到收到视频的最长等待，整数 (5, 60] s。",
-    "start_wait_s": 12,
-    "_说明_min_free_mib": "录像文件所在分区保留空间，整数 [32, 65536] MiB。",
-    "min_free_mib": 256
-  },
   "flight": {
     "_说明_mode": "任务飞控来源，simulation 为仿真，real 为 VKFly 真实设备（需启用 J14 并通过预检）",
     "mode": "simulation",
@@ -49,11 +39,11 @@
     "_说明_source_component": "MAVLink 源组件 ID，整数 [1, 255]",
     "source_component": 191,
     "ack_recovery": {
-      "_说明_arm_retries": "解锁指令额外补发次数，整数 [0, 1]",
+      "_说明_arm_retries": "解锁指令额外补发次数，整数 [0, 10]",
       "arm_retries": 1,
-      "_说明_takeoff_retries": "起飞指令额外补发次数，整数 [0, 1]",
+      "_说明_takeoff_retries": "起飞指令额外补发次数，整数 [0, 10]",
       "takeoff_retries": 1,
-      "_说明_point_retries": "航点指令额外补发次数，整数 [0, 1]",
+      "_说明_point_retries": "航点指令额外补发次数，整数 [0, 10]",
       "point_retries": 1,
       "_说明_arm_observe_s": "解锁缺少回执后遥测观察时限，数值 [0.1, 60] s",
       "arm_observe_s": 4,
@@ -170,59 +160,5 @@
       "_说明_frame_wait_s": "仿真快门后画面等待，有限数值 (0.001, 120] s",
       "frame_wait_s": 1
     }
-  },
-  "_说明_max_waypoints": "任务航点上限，整数 [1, 100] 个",
-  "max_waypoints": 100,
-  "arrival": {
-    "_说明_horizontal_tolerance_m": "到点水平容差，有限数值 (0, +∞) m",
-    "horizontal_tolerance_m": 0.5,
-    "_说明_height_tolerance_m": "到点高度容差，有限数值 (0, +∞) m",
-    "height_tolerance_m": 0.5,
-    "_说明_horizontal_speed_mps": "停稳水平速度上限，有限数值 (0, +∞) m/s",
-    "horizontal_speed_mps": 0.3,
-    "_说明_vertical_speed_mps": "停稳垂直速度上限，有限数值 (0, +∞) m/s",
-    "vertical_speed_mps": 0.2,
-    "_说明_stable_s": "连续停稳时间，有限数值 (0, +∞) s",
-    "stable_s": 1,
-    "_说明_fine_horizontal_tolerance_m": "微调水平外圈容差，有限数值 (0, +∞) m，须大于或等于水平容差",
-    "fine_horizontal_tolerance_m": 2,
-    "_说明_fine_height_tolerance_m": "微调高度外圈容差，有限数值 (0, +∞) m，须大于或等于高度容差",
-    "fine_height_tolerance_m": 1.5,
-    "_说明_fine_speed_mps": "微调速度，有限数值 (0, +∞) m/s",
-    "fine_speed_mps": 0.5,
-    "_说明_max_fine_adjustments": "单点微调轮数上限，整数 [1, +∞) 次",
-    "max_fine_adjustments": 1,
-    "_说明_max_attempts": "单点指点次数上限，整数 [1, +∞) 次",
-    "max_attempts": 3
-  },
-  "photo_retention": {
-    "_说明_keep_days": "已确认归档的板端副本保留期，整数 [1, 3650] 天",
-    "keep_days": 7,
-    "_说明_low_space_pct": "可用空间低于此比例告警，有限数值 [0, 100] %",
-    "low_space_pct": 10,
-    "_说明_sweep_interval_s": "照片清理检查周期，整数 [60, 86400] s",
-    "sweep_interval_s": 3600
-  },
-  "mission": {
-    "_说明_segment_window_pct": "定距触发后允许等待的里程占拍照间隔的比例，有限数值 [1, 100] %",
-    "segment_window_pct": 100,
-    "_说明_pose_request_wait_s": "姿态请求等待，有限数值 (0.001, 3600] s",
-    "pose_request_wait_s": 2,
-    "_说明_segment_pose_wait_s": "航段姿态等待，有限数值 (0.001, 3600] s",
-    "segment_pose_wait_s": 12,
-    "_说明_exposure_position_max_age_s": "曝光位置匹配时差，有限数值 [0.001, 3600] s",
-    "exposure_position_max_age_s": 0.3,
-    "_说明_initial_position_wait_s": "指点前定位等待，有限数值 (0.001, 3600] s",
-    "initial_position_wait_s": 3,
-    "_说明_review_min_s": "到点复核最小等待，有限数值 [0.001, 3600] s",
-    "review_min_s": 5,
-    "_说明_review_stable_margin_s": "复核停稳余量，有限数值 [0.001, 3600] s",
-    "review_stable_margin_s": 1,
-    "_说明_review_travel_margin_s": "复核航行余量，有限数值 [0.001, 3600] s",
-    "review_travel_margin_s": 3,
-    "_说明_target_min_wait_s": "单点指点最小等待，有限数值 (0.001, 3600] s",
-    "target_min_wait_s": 20,
-    "_说明_reposition_ack_wait_s": "指点应答复核等待，有限数值 (0.001, 3600] s",
-    "reposition_ack_wait_s": 1
   }
 }

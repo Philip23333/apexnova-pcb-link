@@ -1,0 +1,12 @@
+{
+  "_说明_device_id": "Prime 注册设备编号，须与调度器设备编号一致。",
+  "device_id": "<设备编号>",
+  "_说明_url": "Prime WebSocket 服务地址，填写设备实际接入地址。",
+  "url": "wss://prime.example.invalid",
+  "_说明_key": "十六进制设备密钥，由现场配置注入，勿提交真实值。",
+  "key": "<设备密钥>",
+  "_说明_business": "是否启用 Prime 任务、媒体及日志业务通道，布尔值。",
+  "business": true,
+  "_说明_log_socket": "板端代理日志转发套接字，由现场配置填写。",
+  "log_socket": "/run/example/pcb-log.sock"
+}

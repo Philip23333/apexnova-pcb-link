@@ -138,6 +138,8 @@ class C12Camera:
                 except (OSError, RuntimeError):
                     if attempt + 1 >= config.get('download_attempts', 2) or monotonic() >= deadline:
                         raise
+            if guard := config.get('write_guard'):
+                guard('photo', size)
             temporary.write_bytes(jpeg)
             temporary.replace(path)
         except Exception:

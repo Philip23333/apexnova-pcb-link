@@ -251,6 +251,7 @@ class RunContext:
     singles: dict
     segments: dict
     cancelled: Callable = lambda: False
+    media: object = None
 
 
 class StopRequested(RuntimeError):
@@ -266,6 +267,7 @@ class Mission:
 
     def __init__(self, context, deps):
         self.pack, self.directory, self.write_event = context.pack, context.directory, context.event
+        self.media = context.media
         self.singles, self.segments = context.singles, context.segments
         self.open_flight, self.cameras = deps.open_flight, deps.cameras
         self.pose_wait_s = deps.pose_wait_s
@@ -568,14 +570,16 @@ class Mission:
                 raise RuntimeError('已有飞行任务或飞控状态未知')
             prepared_ground = True
             try:
-                self.camera = self.cameras.open(self.directory, self.event)
+                self.camera = self.cameras.open(self.media.directory('photo', self.pack['run_id']) if self.media else self.directory, self.event)
             except (OSError, RuntimeError) as error:
                 self.event('CAMERA_FAILED', reason=str(error))
             self.event('ACCEPTED')
             self.check_stop()
             if self.pack['payload'].get('record'):
                 from .recording import Recording
-                recording = Recording(self.recording_config or {}, self.directory, self.pack['run_id'], self.write_event)
+                video_dir = self.media.directory('video', self.pack['run_id']) if self.media else self.directory
+                recording = Recording(self.recording_config or {}, video_dir, self.pack['run_id'], self.write_event,
+                                      storage=self.media)
                 recording.start()
                 self.check_stop()
             self.event('TAKEOFF')

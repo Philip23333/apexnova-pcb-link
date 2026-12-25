@@ -3,7 +3,17 @@ import json
 import math
 from importlib.resources import files
 
-DEFAULTS_FILE = files(__package__).joinpath('defaults.json')
+SCHEDULER_FILE = 'task-scheduler.json'
+WAYPOINT_FILE = 'waypoint-execution.json'
+LOGGING_FILE = 'scheduler-logging.json'
+MEDIA_FILE = 'task-media-storage.json'
+SOURCE_FILE = 'task-recording-source.json'
+PRIME_FILE = 'prime-connection.json'
+WAYPOINT_KEYS = frozenset(('arrival', 'max_waypoints', 'mission'))
+SCHEDULER_KEYS = frozenset(('service', 'flight', 'gimbal'))
+# Compatibility for old profiles and simulation without a task media configuration.
+LEGACY_RECORDING = dict(rtsp_url='', segment_s=30, start_wait_s=12, min_free_mib=256)
+LEGACY_RETENTION = dict(keep_days=7, low_space_pct=10, sweep_interval_s=3600)
 
 
 FIELD_DEFINITIONS = [
@@ -125,9 +135,10 @@ def merge(defaults, overrides):
 def defaults():
     if '_BUNDLED_DEFAULTS' in globals():
         return json.loads(_BUNDLED_DEFAULTS)
-    doc = read_options(DEFAULTS_FILE)
-    doc['logging'] = read_options(DEFAULTS_FILE.parent.joinpath('logging.json'))
-    return doc
+    presets = files(__package__).joinpath('presets')
+    return {**read_options(presets.joinpath(SCHEDULER_FILE)), **read_options(presets.joinpath(WAYPOINT_FILE)),
+            'logging': read_options(presets.joinpath(LOGGING_FILE)),
+            'recording': dict(LEGACY_RECORDING), 'photo_retention': dict(LEGACY_RETENTION)}
 
 
 def strip_notes(obj):
@@ -154,7 +165,66 @@ def logging_overrides(doc, options):
     return {**doc, 'logging': {**legacy, **options}}
 
 
+def split_profile(path):
+    return path.name == SCHEDULER_FILE
+
+
+def config_root(path):
+    # Moving files into conf/ must not relocate tokens, logs or the runtime directory.
+    return path.parent.parent if split_profile(path) and path.parent.name == 'conf' else path.parent
+
+
+SPLIT_FILES = (SCHEDULER_FILE, WAYPOINT_FILE, LOGGING_FILE, MEDIA_FILE, SOURCE_FILE, PRIME_FILE)
+MEDIA_KEYS = frozenset(('directory', 'total_quota_gb', 'photo_quota_gb', 'video_quota_gb',
+                        'min_filesystem_free_gib', 'warn_usage_pct', 'keep_days',
+                        'sweep_interval_s', 'recording'))
+
+
+def without_notes(value):
+    if isinstance(value, dict):
+        return {k: without_notes(v) for k, v in strip_notes(value).items()}
+    if isinstance(value, list):
+        return [without_notes(v) for v in value]
+    return value
+
+
+def split_options(documents):
+    def module(name, allowed):
+        if name not in documents:
+            raise FileNotFoundError(name)
+        doc = without_notes(documents[name])
+        if not isinstance(doc, dict):
+            raise ValueError(f'{name} 须为 JSON 对象')
+        if unknown := doc.keys() - allowed:
+            raise ValueError(f'{name} 未知或不属于该模块的配置项 {sorted(unknown)}')
+        return doc
+
+    doc = module(SCHEDULER_FILE, SCHEDULER_KEYS)
+    if WAYPOINT_FILE in documents:
+        doc.update(module(WAYPOINT_FILE, WAYPOINT_KEYS))
+    if LOGGING_FILE in documents:
+        doc['logging'] = module(LOGGING_FILE, LOG_DEFAULTS.keys())
+    if MEDIA_FILE in documents or SOURCE_FILE in documents or doc.get('flight', {}).get('mode') == 'real':
+        unified = module(MEDIA_FILE, MEDIA_KEYS)
+        recording = unified.get('recording')
+        if not isinstance(recording, dict) or recording.keys() != {'segment_s', 'start_wait_s'}:
+            raise ValueError(f'{MEDIA_FILE} 的 recording 只接受并要求 segment_s 和 start_wait_s')
+        source = module(SOURCE_FILE, {'rtsp_url'})
+        if 'rtsp_url' not in source:
+            raise ValueError(f'{SOURCE_FILE} 缺少 rtsp_url')
+        doc['media_storage'] = unified
+        doc['recording'] = {**recording, **source}
+    return doc
+
+
+def load_split_profile(path):
+    return split_options({name: read_options(file) for name in SPLIT_FILES if name != PRIME_FILE
+                          and (file := path.with_name(name)).exists()})
+
+
 def load_profile(path, *, agent=False):
+    if not agent and split_profile(path):
+        return load_split_profile(path)
     doc = read_options(path)
     if agent and not doc.get('logging'):
         return doc

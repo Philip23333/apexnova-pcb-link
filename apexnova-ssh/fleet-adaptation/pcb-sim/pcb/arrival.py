@@ -1,19 +1,15 @@
 """Settings for the PCB simulation service."""
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config_model import effective_config, validate_arrival, validate_number
+from .config_model import SCHEDULER_FILE, effective_config, load_profile, validate_arrival, validate_number
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / 'config.json'
+DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / 'conf' / SCHEDULER_FILE
 
 
 def load_config(path):
-    config = json.loads(path.read_text(encoding='utf-8-sig'))
-    if not isinstance(config, dict):
-        raise ValueError('PCB 配置须为 JSON 对象')
-    config = effective_config(config)
+    config = effective_config(load_profile(path))
     max_waypoints = config['max_waypoints']
     validate_number('max_waypoints', max_waypoints, 1, 100, True, 100)
     return max_waypoints, ArrivalConfig.from_options(config.get('arrival'))

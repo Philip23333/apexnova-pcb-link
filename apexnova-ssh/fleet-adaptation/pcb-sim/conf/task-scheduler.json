@@ -1,0 +1,11 @@
+{
+  "_说明": "任务调度器现场覆盖；字段、单位和范围见 pcb/presets/task-scheduler.json。",
+  "flight": {
+    "ack_recovery": {
+      "arm_retries": 10,
+      "takeoff_retries": 10,
+      "point_retries": 10,
+      "rtl_retries": 10
+    }
+  }
+}

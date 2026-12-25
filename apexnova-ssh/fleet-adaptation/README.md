@@ -5,6 +5,10 @@
 部署根目录：`/srv/apexnova/drone-sim`。
 配置入口：`deploy/fleet.json`，本目录保留同一份配置及本次适配源码。
 
+## 当前 PCB 任务入口
+
+天枢创建真实任务使用 `POST /api/v1/customer/drone-tasks/{id}/runs`，由 API 编译冻结航线的 `mission_pack`，经 Prime 交给 PCB 调度器。用返回的运行 ID 查询 `GET /api/v1/customer/drone-tasks/runs/{runId}`。相关配置及板端角色见 [PCB 调度程序](pcb-sim/README.md#当前任务通路)，接口与排查见 [天枢 API 任务通路](https://github.com/jieduanzhe/apexnova-tianshu-api/blob/master/docs/inspection-airway-drone-link.md)。
+
 ## 当前机队
 
 | 名称 | 类型 | 设备编号 | 系统编号 | 约旋翼包络（米） | 起点（东、北） |
@@ -68,6 +72,10 @@ bash deploy/drone.sh logs
 
 心跳在正常待命/活动状态（原生 `system_status=3/4`）下，依据 ArduPilot 的 `base_mode` 解锁位转换微克电机状态：已解锁输出 `system_status=4`，已上锁输出 `3`。初始化、故障和关闭状态保留原值；适配器内部仍保留原生心跳，供原生航线与起飞判断使用。不能用解锁指令的成功回执代替实际解锁反馈。
 
+#### 历史 SITL 航线装订、回读和启动
+
+本节记录 2026-11-11 的 SITL 适配。尾航点写入、飞控回读及 `44062` 属于当时的适配器执行流程。现行 PCB 接收 v2 任务包，由调度器处理飞行、拍摄与收尾。
+
 2026-11-11 补充 `VKFLY_CMD_MISSION_START(44062)`：支持 `COMMAND_LONG`，`param1=0` 或 NaN 从头开始，`param2=0` 正常执行，`param3=0/1` 分别表示完成后悬停/返航。要求已解锁、航线已读取且没有其他指令或航线交换。适配器通过私有发送方 253/192 追加或替换原生结束航点（17/20），等待写入成功和读回一致后发送 ArduPilot 命令 300，对外回执保留 44062。返航航点的 `param4` 使用 0；ArduPilot 不接受该航点的 NaN 偏航值。
 
 航线读回会探测并隐藏原生结束航点，进度也只计算业务航点。实际执行悬停结束航点后，回报微克悬停模式及 `loiter_reason=3`；实际进入返航结束航点后，回报微克返航模式及 `rtl_reason=13`。写入、读回失败时返回失败，超时或人工取消后隔离迟到回包，重新连接适配器后可发起下一次启动。
@@ -75,6 +83,8 @@ bash deploy/drone.sh logs
 对应定向测试：`node --test test/mission-finish.test.js test/mission-start.test.js`。测试覆盖两类结束动作、末尾替换、回执转换、私有消息隔离，以及失败/超时/取消不会启动航线。
 
 2026-11-11 已通过现有云端中继在中型仿真机实测两条短航线：`param3=0` 完成后悬停并回报原因 3；`param3=1` 完成后由原生返航航点执行返航、落地和上锁，回报原因 13。两次请求端均收到匹配请求编号的 44062 成功回执。测试结束已恢复原 4 个航点，三架仿真机在线且上锁。证据：工作区 `.local/diagnostics/mission-start-44062-live-20261111.json`。
+
+#### SITL 组件版本查询
 
 2026-11-11 补充 `VK_COMP_VERSION(53006)` 查询：收到 `COMMAND_LONG / MAV_CMD_REQUEST_MESSAGE(512)` 且 `param1=53006` 时，由适配器返回成功 `COMMAND_ACK` 和版本报文。`param2=1` 查询飞控，`param2=0` 返回当前唯一提供版本信息的飞控组件；其他组件返回不支持。底层连接断开或目标编号不匹配时沿用原有处理。
 

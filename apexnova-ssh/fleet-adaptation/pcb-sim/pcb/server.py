@@ -13,11 +13,13 @@ from pathlib import Path
 from .arrival import DEFAULT_CONFIG
 from .c12 import C12Camera, device_target
 from .configuration import load_service
+from .config_model import split_profile
+from .dashboard_config import DashboardConfig, decode, load_modules
 from .mission import Mission, MissionDeps, RunContext, validate
 from .camera_port import ConfiguredCameraFactory
 from .pcb_log import PcbLog
 from .j14 import J14Telemetry
-from . import motor_photo_test, recording
+from . import motor_photo_test, recording, media_storage
 
 
 MAX_REQUEST_BYTES = 128 * 1024
@@ -30,6 +32,10 @@ MEDIA_ISSUES = {'MISSED', 'MEDIA_FAILED', 'CAMERA_FAILED', 'GIMBAL_FAILED', 'REC
 class Registry:
     def __init__(self, settings, create_mission, cameras, preflight, journal=None, telemetry=None):
         self.settings = settings
+        profile = getattr(settings, 'media_storage', None)
+        self.media_storage = media_storage.MediaStorage(profile, settings.data.parent) if profile else None
+        if self.media_storage and isinstance(cameras, ConfiguredCameraFactory):
+            cameras.write_guard = self.media_storage.check_write
         self.vehicle, self.root = settings.vehicle, settings.data
         self.max_waypoints = settings.max_waypoints
         self.arrival = settings.arrival
@@ -110,13 +116,13 @@ class Registry:
                         continue
                     photo = {key: value for key, value in pending.items() if key not in {'type', 'id', 'at'}}
                     try:
-                        self.event(run_id, 'PHOTO', **self.cameras.recover(self.root / run_id, photo))
+                        self.event(run_id, 'PHOTO', **self.cameras.recover(media_storage.directory(self, 'photo', run_id), photo))
                     except (OSError, RuntimeError) as error:
                         self.event(run_id, 'MEDIA_FAILED', **photo, reason=str(error) or type(error).__name__)
                 if run.get('pack', {}).get('payload', {}).get('record'):
                     known = {item['capture_id'] for item in run.get('videos', [])}
                     try:
-                        for segment in recording.segments(self.root / run_id, run_id):
+                        for segment in recording.segments(media_storage.directory(self, 'video', run_id), run_id):
                             if segment['capture_id'] not in known:
                                 self.event(run_id, 'VIDEO', **segment)
                     except (OSError, ValueError):
@@ -194,10 +200,16 @@ class Registry:
 
             def execute():
                 try:
+                    if self.media_storage and pack.get('kind') != motor_photo_test.KIND:
+                        for kind in ('photo', 'video'):
+                            self.media_storage.directory(kind, run_id).mkdir(exist_ok=True)
                     context = RunContext(pack, directory,
                                          lambda kind, **details: self.event(run_id, kind, **details),
-                                         singles, segments, lambda: run_id in self.stop_requests)
+                                         singles, segments, lambda: run_id in self.stop_requests,
+                                         media=self.media_storage if pack.get('kind') != motor_photo_test.KIND else None)
                     self.create_mission(context).execute()
+                except OSError as error:
+                    self.event(run_id, 'FAILED', reason=str(error))
                 finally:
                     with self.lock:
                         self.active = None
@@ -253,7 +265,10 @@ def handler(registry, token):
                 elif route[2] is None:
                     self.respond(200, registry.snapshot(run))
                 elif any(p['capture_id'] == route[2] for p in run['photos']):
-                    photo = registry.root / route[1] / (route[2] + '.jpg')
+                    photo = media_storage.directory(registry, 'photo', route[1]) / (route[2] + '.jpg')
+                    if not photo.is_file():
+                        self.respond(404, {'error': '板端成片不存在'})
+                        return
                     self.data(200, photo.read_bytes(), 'image/jpeg')
                 else:
                     self.respond(404, {'error': '成片不存在'})
@@ -367,22 +382,23 @@ def main():
     parser.add_argument('--host')
     parser.add_argument('--port', type=int)
     args = parser.parse_args()
+    modules = None
     try:
-        settings = load_service(args)
+        if split_profile(args.config.resolve()):
+            modules = load_modules(args.config.resolve())
+        settings = load_service(args, None if modules is None else decode(modules))
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.error(f'{args.config}: {error}')
     os.umask(0o077)
     token = settings.token_file.read_bytes().strip()
     if len(token) < MIN_TOKEN_BYTES:
         raise ValueError('任务通道令牌无效')
-    prime_config = args.config.with_name('prime.json')
+    config = settings.prime
     business = None
-    if prime_config.exists():
-        config = json.loads(prime_config.read_text(encoding='utf-8'))
-        if config.get('business') is True:
-            from .prime_business import PrimeBusiness
-            business = PrimeBusiness(config, settings.flight['mode'], settings.logging,
-                                     photo_chunk_kib=settings.photo_chunk_kib, retention=settings.photo_retention)
+    if config is not None and config.get('business') is True:
+        from .prime_business import PrimeBusiness
+        business = PrimeBusiness(config, settings.flight['mode'], settings.logging,
+                                 photo_chunk_kib=settings.photo_chunk_kib, retention=settings.photo_retention)
     bridge_path = settings.logging.pop('log_socket', '')
     journal = None
     if os.environ.get('PCB_LOG_DISABLED') != '1':
@@ -390,19 +406,25 @@ def main():
                          upload=business.upload if business else None)
     try:
         registry = build_registry(settings, journal)
+        if registry.media_storage:
+            threading.Thread(target=media_storage.maintain,
+                             args=(registry, registry.vehicle['device_id']), daemon=True,
+                             name='media-retention').start()
         if journal:
             journal.task_active = lambda: registry.active is not None
         if business:
+            if modules is not None:
+                registry.dashboard_config = DashboardConfig(args, registry, modules)
             business.start(registry)
             bridge_path = bridge_path or config.get('log_socket')
             if bridge_path:
                 from .log_bridge import start_bridge
                 start_bridge(bridge_path, business.device, business.upload,
                              read_timeout=settings.logging['bridge_read_timeout_s'])
-        if prime_config.exists():
+        if config is not None:
             from .prime import start_telemetry
             from .dashboard_snapshot import DashboardSnapshot
-            start_telemetry(prime_config, registry.telemetry,
+            start_telemetry(config, registry.telemetry,
                             DashboardSnapshot(registry, business is not None))
         if journal and settings.flight['j14']['enabled']:
             from .j14_logging import observe_j14

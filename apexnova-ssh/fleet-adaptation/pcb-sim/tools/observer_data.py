@@ -15,8 +15,10 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from pcb.config_model import (FIELDS, at, effective_config, exclusive_bounds, field_active, load_profile,
-                              logging_overrides, supported, validate_config, validate_runtime)
+from pcb.config_model import (FIELDS, LOGGING_FILE, MEDIA_FILE, SCHEDULER_FILE, SOURCE_FILE, WAYPOINT_FILE,
+                              WAYPOINT_KEYS, at, config_root, effective_config, exclusive_bounds, field_active,
+                              load_profile, logging_overrides, split_profile, supported, validate_config,
+                              validate_runtime)
 
 RUN_ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 BASE = Path('/home/neardi/pcb-sim')
@@ -68,13 +70,24 @@ def read_view(path, version):
     doc = json.loads(raw.decode('utf-8-sig'))
     digest = hashlib.sha256(raw)
     options = {}
-    log_path = path.with_name('logging.json')
+    split = split_profile(path)
+    log_path = path.with_name(LOGGING_FILE if split else 'logging.json')
     if version == 'current' and log_path.is_file():
         log_raw = log_path.read_bytes()
         digest.update(b'\0' + log_raw)
         options = json.loads(log_raw.decode('utf-8-sig'))
-    merged = logging_overrides(doc, options) if version == 'current' and isinstance(doc, dict) else doc
+    if split:
+        for name in (WAYPOINT_FILE, MEDIA_FILE, SOURCE_FILE):
+            other = path.with_name(name)
+            if other.is_file():
+                digest.update(name.encode() + b'\0' + other.read_bytes())
+        merged = load_profile(path)
+    else:
+        merged = logging_overrides(doc, options) if version == 'current' and isinstance(doc, dict) else doc
     effective = effective_config(merged, version)
+    fields = field_info(effective, version)
+    if split:
+        fields = [field for field in fields if not field['key'].startswith(('photo_retention.', 'recording.'))]
     modes = dict(flight=at(effective, 'flight.mode', 'simulation'),
                  gimbal=at(effective, 'gimbal.mode', 'simulation'))
     connection = []
@@ -93,7 +106,7 @@ def read_view(path, version):
             value = '已配置' if value else '未配置'
         connection.append(dict(key=key, label=label, value=value))
     return doc, options, effective, dict(revision=digest.hexdigest(),
-                                modes=modes, fields=field_info(effective, version), connection=connection)
+                                modes=modes, fields=fields, connection=connection)
 
 
 def config_view(path, version):
@@ -140,11 +153,19 @@ def write_config(path, version, revision, changes):
     allowed = {field['key']: field for field in view['fields'] if field['enabled']}
     if not isinstance(changes, dict) or not changes or not changes.keys() <= allowed.keys():
         raise ValueError('包含未启用或未知的配置项')
+    split = split_profile(path)
+    waypoint_path = path.with_name(WAYPOINT_FILE)
+    waypoint = read_json(waypoint_path) if split and waypoint_path.is_file() else {}
+    scheduler_changed = waypoint_changed = False
     for key, value in changes.items():
         if key.startswith('logging.'):
             options[key.split('.', 1)[1]] = value
+        elif split and key.split('.')[0] in WAYPOINT_KEYS:
+            set_value(waypoint, key, value, effective)
+            waypoint_changed = True
         else:
             set_value(doc, key, value, effective)
+            scheduler_changed = True
         if not key.endswith(('.0', '.1')):
             set_value(effective, key, value, effective)
 
@@ -157,16 +178,18 @@ def write_config(path, version, revision, changes):
                             if field['key'] == 'flight.sitl_port')
         # The scheduler validates the port against the selected vehicle's dedicated port.
         if values['flight.sitl_port'] != current_port:
-            runtime = path.parent / at(effective, 'flight.runtime_file', '../config/fleet/runtime.json')
+            runtime = config_root(path) / at(effective, 'flight.runtime_file', '../config/fleet/runtime.json')
             if not runtime.is_file():
                 raise ValueError('缺少机队运行时文件，无法校验任务 SITL 端口')
             validate_runtime(effective, read_json(runtime))
 
     updates = {}
     if any(key.startswith('logging.') for key in changes):
-        updates[path.with_name('logging.json')] = options
-    if any(not key.startswith('logging.') for key in changes):
+        updates[path.with_name(LOGGING_FILE if split else 'logging.json')] = options
+    if scheduler_changed:
         updates[path] = doc
+    if waypoint_changed:
+        updates[waypoint_path] = waypoint
     save_files(updates)
     return config_view(path, version)[2]
 
@@ -277,7 +300,8 @@ def resolve_profile(profile):
     source = base / 'server.py'
     if source.is_file() and 'from pcb.pcb_log import PcbLog' in source.read_text(encoding='utf-8-sig'):
         version = 'current'
-    return name, base / data, base / config, version
+    split = base / 'conf' / SCHEDULER_FILE
+    return name, base / data, split if split.is_file() else base / config, version
 
 
 def profile_status(profile):
@@ -300,7 +324,7 @@ def active_state(unit):
 
 def flight_command(config_path, request):
     settings = effective_config(load_profile(config_path))
-    token = (config_path.parent / settings['service']['token_file']).read_text(encoding='utf-8').strip()
+    token = (config_root(config_path) / settings['service']['token_file']).read_text(encoding='utf-8').strip()
     query = urllib.request.Request(
         f"http://127.0.0.1:{settings['service']['port']}/flight-command",
         data=json.dumps(request).encode(),
@@ -319,7 +343,7 @@ def flight_command(config_path, request):
 def real_flight_telemetry(config_path):
     config = effective_config(load_profile(config_path))
     try:
-        token = (config_path.parent / config['service']['token_file']).read_text(encoding='utf-8').strip()
+        token = (config_root(config_path) / config['service']['token_file']).read_text(encoding='utf-8').strip()
         request = urllib.request.Request(
             f"http://127.0.0.1:{config['service']['port']}/telemetry",
             headers={'Authorization': f'Bearer {token}'})
@@ -339,7 +363,7 @@ def board_status(config_path):
     device_id = at(config, 'service.device_id', '')
     service = systemd_properties(SCHEDULER_UNIT)
     agent = active_state(AGENT_UNIT)
-    socket_path = config_path.parent / config['gimbal']['c12']['socket']
+    socket_path = config_root(config_path) / config['gimbal']['c12']['socket']
     sitl_port = at(config, 'flight.sitl_port', 5763)
     try:
         with socket.create_connection((config['flight']['host'], sitl_port), timeout=1):
@@ -349,7 +373,7 @@ def board_status(config_path):
 
     device_url = f"http://127.0.0.1:{at(config, 'service.port', 9491)}/device"
     try:
-        token = (config_path.parent / config['service']['token_file']).read_text(encoding='utf-8').strip()
+        token = (config_root(config_path) / config['service']['token_file']).read_text(encoding='utf-8').strip()
         request = urllib.request.Request(device_url, headers={'Authorization': f'Bearer {token}'})
         with urllib.request.urlopen(request, timeout=3) as response:
             device = json.load(response)
@@ -373,7 +397,7 @@ def board_status(config_path):
                               'import platform, pymavlink; print(platform.python_version(), pymavlink.__version__)'],
                             capture_output=True, text=True, timeout=4)
     log_states = []
-    for directory in (config_path.parent / config['logging']['spool'],
+    for directory in (config_root(config_path) / config['logging']['spool'],
                       Path('/home/neardi/c12-platform/state/pcb-logs')):
         snapshot = directory / 'status.snapshot'
         if snapshot.is_file():
@@ -418,7 +442,7 @@ def handle(action, profile, payload, local=None):
                 raise RuntimeError('无法读取 PCB 服务日志')
             lines = [line for line in journal.stdout.splitlines() if line != '-- No entries --']
         else:
-            lines = tail_lines(config.parent / 'server.log', 320, 256 * 1024)
+            lines = tail_lines(config_root(config) / 'server.log', 320, 256 * 1024)
         lines = [line for line in lines if not re.search(r'"GET /(?:runs/|device\b)', line)]
         return dict(source='systemd journal · ' + SCHEDULER_UNIT if profile == 'c12' else 'server.log',
                     lines=lines[-150:])
@@ -426,7 +450,7 @@ def handle(action, profile, payload, local=None):
         return board_status(config)
     if action == 'telemetry_connection':
         settings = effective_config(load_profile(config))
-        token = (config.parent / settings['service']['token_file']).read_text(encoding='utf-8').strip()
+        token = (config_root(config) / settings['service']['token_file']).read_text(encoding='utf-8').strip()
         return dict(port=settings['service']['port'], token=token, flight_mode=settings['flight']['mode'])
     if action == 'flight-command':
         if config is None:
@@ -443,7 +467,7 @@ def handle(action, profile, payload, local=None):
     if action == 'trace':
         if config and config.is_file():
             spool = effective_config(load_profile(config))['logging']['spool']
-            spool = config.parent / spool
+            spool = config_root(config) / spool
         else:
             spool = root.parent / 'pcb-logs'
         return trace_for(spool, run_id, payload.get('channel', 'all'), payload.get('before'))

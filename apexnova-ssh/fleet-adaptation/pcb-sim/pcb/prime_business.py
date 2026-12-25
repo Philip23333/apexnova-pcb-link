@@ -13,9 +13,8 @@ from contextlib import closing
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from websocket import create_connection
 
-from . import config_model, photo_retention, recording
+from . import config_model, photo_retention, recording, media_storage
 
 # Older C12 images predate the shared transport defaults. Keep their wire settings.
 LOG_DEFAULTS = getattr(config_model, 'LOG_DEFAULTS', {'prime_ready_timeout_s': 5, 'prime_ack_timeout_s': 90})
@@ -96,13 +95,16 @@ class PrimeBusiness:
             raise ValueError('Prime device mismatch')
         self.registry = registry
         registry.notify = self.notify
-        threading.Thread(target=photo_retention.maintain, args=(registry, self.device, self.retention),
-                         daemon=True, name='photo-retention').start()
+        if not getattr(registry, 'media_storage', None):
+            threading.Thread(target=photo_retention.maintain, args=(registry, self.device, self.retention),
+                             daemon=True, name='photo-retention').start()
         for channel in ('control', 'data'):
             threading.Thread(target=self.connect, args=(channel,), daemon=True, name='prime-' + channel).start()
         threading.Thread(target=self.publish, daemon=True, name='prime-events').start()
 
     def connect(self, channel):
+        from websocket import create_connection
+
         while True:
             try:
                 with closing(create_connection(self.url + '/' + channel, timeout=10, redirect_limit=0)) as socket:
@@ -136,6 +138,8 @@ class PrimeBusiness:
         from .server import Conflict, Unavailable, MAX_REQUEST_BYTES
         action = body['action']
         reply = dict(request_id=body['request_id'], status=200)
+        if action == 'pcb.config.request':
+            return self.config_command(body, reply)
         if action == 'pcb.device.query':
             flight_info = {}
             if hasattr(self.registry, 'flight_status'):
@@ -143,6 +147,7 @@ class PrimeBusiness:
                 flight_info.update(flight_inhibited=inhibited, ground_confirmed=ground)
             return dict(reply, action='pcb.device.info', mode=self.mode, active=self.registry.active,
                         home=self.registry.vehicle.get('home'), mission_pack_version=2,
+                        config_control=hasattr(self.registry, 'dashboard_config'),
                         task_recording=recording.available(getattr(getattr(self.registry, 'settings', None), 'recording', {})),
                         **flight_info)
         reply['action'] = 'pcb.run.ack' if action == 'pcb.run.submit' else 'pcb.run.snapshot'
@@ -174,6 +179,34 @@ class PrimeBusiness:
                 if run_id not in self.registry.runs and self.registry.active is None:
                     reply.update(run_id=run_id, not_started=True)
         return reply
+
+    def config_command(self, body, reply):
+        from .dashboard_config import ConfigConflict
+
+        reply['action'] = 'pcb.config.result'
+        manager = getattr(self.registry, 'dashboard_config', None)
+        if manager is None:
+            return dict(reply, status=409, error='板端未启用分模块配置管理')
+        op = body.get('op')
+        try:
+            if op == 'view':
+                result = manager.view(body['tenant'])
+            elif op == 'status':
+                result = manager.status(body['tenant'], body['actor'], body['operation_id'])
+            elif op == 'probe':
+                result = manager.probe(body['rtsp_url'])
+            elif op == 'apply':
+                result = manager.apply(body)
+            else:
+                raise ValueError('未知配置请求')
+            return dict(reply, result=result)
+        except ConfigConflict as error:
+            return dict(reply, status=409, error=str(error))
+        except (KeyError, TypeError, ValueError) as error:
+            return dict(reply, status=400, error=str(error) if isinstance(error, ValueError) else '配置请求格式错误')
+        except OSError:
+            LOG.exception('PCB configuration I/O failure')
+            return dict(reply, status=503, error='板端配置文件读取或写入失败，请查询操作结果')
 
     def notify(self, run_id, event):
         try:
@@ -210,7 +243,7 @@ class PrimeBusiness:
                 run = self.registry.runs[run_id]
                 if run['pack']['device_id'] != self.device or not any(p['capture_id'] == capture for p in run['photos']):
                     raise KeyError(capture)
-            with (self.registry.root / run_id / (capture + '.jpg')).open('rb') as image:
+            with (media_storage.directory(self.registry, 'photo', run_id) / (capture + '.jpg')).open('rb') as image:
                 image.seek(offset)
                 chunk = image.read(self.photo_chunk_bytes)
             return dict(reply, status=200, offset=offset, bytes=base64.b64encode(chunk).decode())
@@ -226,11 +259,18 @@ class PrimeBusiness:
             media = next((item for item in run.get('videos', []) if item['capture_id'] == capture), None)
             if media is None or type(offset) is not int or offset < 0:
                 raise KeyError(capture)
-        path = self.registry.root / run_id / (capture + '.mp4')
+        path = media_storage.directory(self.registry, 'video', run_id) / (capture + '.mp4')
         if receipt is not None:
             if receipt != media['sha256'] or offset != media['size_bytes']:
                 return dict(reply, status=409, error='录像归档回执与板端记录不符')
-            path.unlink(missing_ok=True)
+            if getattr(self.registry, 'media_storage', None):
+                if path.exists():
+                    try:
+                        photo_retention.confirm(self.registry, self.device, run_id, capture, offset, receipt, kind='video')
+                    except (OSError, ValueError, KeyError):
+                        return dict(reply, status=409, error='录像归档回执与板端文件不符')
+            else:
+                path.unlink(missing_ok=True)
             return dict(reply, status=200, retained=True, offset=offset, bytes='')
         if offset >= media['size_bytes']:
             raise ValueError('录像偏移超出范围')

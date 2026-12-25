@@ -140,6 +140,7 @@ class PcbLog:
             now = int((time.monotonic() - self.started) * 1000)
             idle_width = None if self.task_active() else self.config.get('idle_window_ms')
             ready = list(pending)
+            self.sampler.width = self.config['window_ms']
             for row in self.sampler.collect(items, now, stopping, idle_width):
                 if row['kind'] in {'TELEMETRY', 'DIAGNOSTIC'} and not row.get('action_id') and not row.get('related_records'):
                     if not samples:

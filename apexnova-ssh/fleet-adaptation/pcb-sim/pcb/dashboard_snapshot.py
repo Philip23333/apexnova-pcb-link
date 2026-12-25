@@ -88,6 +88,10 @@ class DashboardSnapshot:
                         detail='已启用' if registry.journal else '未启用'),
                    dict(name='业务链路', state='enabled' if self.business_enabled else 'disabled',
                         detail='已启用' if self.business_enabled else '未启用')]
+        store = getattr(registry, 'media_storage', None)
+        if store:
+            modules.append(dict(name='任务媒体存储', state='warning' if store.warning else 'running',
+                                detail=store.warning or '已启用'))
         return dict(schema_version=1, sampled_at_ms=int(time.time() * 1000),
                     system=dict(hostname=platform.node(), os=platform.system(), kernel=platform.release(),
                                 architecture=platform.machine(), version=os.environ.get('PCB_VERSION'),

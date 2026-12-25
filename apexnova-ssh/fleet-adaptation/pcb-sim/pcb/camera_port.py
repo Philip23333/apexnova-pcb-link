@@ -24,11 +24,12 @@ class CameraFactory(Protocol):
 class ConfiguredCameraFactory:
     def __init__(self, settings):
         self.settings = settings
+        self.write_guard = None
 
     def open(self, directory, event):
         if self.settings['mode'] == 'real':
             from .c12 import C12Camera
-            return C12Camera(self.settings['c12'], directory, event)
+            return C12Camera({**self.settings['c12'], 'write_guard': self.write_guard}, directory, event)
         from .camera_simulation import CameraLink
         return CameraLink(self.settings, directory)
 
@@ -36,4 +37,4 @@ class ConfiguredCameraFactory:
         if self.settings['mode'] != 'real':
             raise RuntimeError('当前服务配置没有 C12 原图通道')
         from .c12 import C12Camera
-        return C12Camera.fetch_photo(self.settings['c12'], directory, photo)
+        return C12Camera.fetch_photo({**self.settings['c12'], 'write_guard': self.write_guard}, directory, photo)

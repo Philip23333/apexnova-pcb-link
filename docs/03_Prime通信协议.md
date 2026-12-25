@@ -12,10 +12,24 @@
 | control | API `pcb.run.submit` | 携带 run_id、mission_pack，`pcb.run.ack` 带 status 和 snapshot 或 error |
 | control | API `pcb.run.query` | `pcb.run.snapshot` 返回运行、事件与照片清单 |
 | control | PCB `pcb.run.event` | run_id、event，断线或事件缺失时重新查询快照 |
+| control | API `pcb.config.request` | PCB 返回 `pcb.config.result`，沿用 `request_id` |
 | data | API `pcb.photo.request` | run_id、capture_id、字节 offset，`pcb.photo.chunk` 回传同一 offset 与 Base64 bytes |
 | data | PCB `pcb.log.batch` | batches 内为同会话批次，`pcb.log.ack` 逐批确认，见 [日志协议](05_日志模块设计.md) |
 
 业务状态 200 表示本次请求成功，400 表示输入错误，404 表示运行或原图缺失，409 包括冲突、占用和预检不可用。应结合 error 判断。板端兼容 HTTP 接口对 Unavailable 返回 503。HTTP 的 `POST /runs` 和 `GET /runs/{run_id}` 用于本地兼容联调。
+
+## 板端配置
+
+配置请求复用控制通道和 `pcb.frame`。Prime 只按方向放行 `pcb.config.request` 和 `pcb.config.result`，不解释 `op`。天枢 API 校验设备范围和操作权限，C12 调度器校验参数并执行。
+
+| 请求字段 `op` | 用途 | 业务字段 |
+| --- | --- | --- |
+| `view` | 读取生效配置 | `tenant` |
+| `probe` | 测试板端录像取流 | `rtsp_url` |
+| `apply` | 应用修改或回退 | `tenant`、`actor`、`operation_id`、`version`；修改传 `module` 与 `changes`，回退传 `rollback` |
+| `status` | 按操作编号查回执 | `tenant`、`actor`、`operation_id` |
+
+回复包含 `status`，成功时返回 `result`，失败时返回 `error`。每次请求用 `request_id` 匹配应答；应用结果待确认时，跨请求使用同一个 `operation_id` 查询或重试。
 
 ## 原图归档
 
