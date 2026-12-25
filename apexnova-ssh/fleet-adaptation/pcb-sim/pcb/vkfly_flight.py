@@ -140,28 +140,42 @@ class VKFlyFlight(VKFlyState):
 
     def _recover(self, operation, guard, evidence, *, retry_evidence='unchanged', **fields):
         limit = self.recovery[operation + '_retries']
+        retries_sent = 0
         for attempt in range(limit + 1):
             try:
                 if self._request(operation, guard, **fields):
                     return False
+                retries_sent = attempt  # 第 0 轮为首次发送，补发前被中止的轮次不计入。
             except _RetryStateChanged as changed:
                 status = changed.state or 'unknown'
                 self.event('FLIGHT_COMMAND_RECOVERY', operation=operation, attempt=attempt,
-                           evidence=status, before_retry=True, **fields)
+                           evidence=status, before_retry=True, retries_sent=retries_sent,
+                           retry_limit=limit, **fields)
                 if status == 'applied':
                     self.command_uncertain = False
                     return True
                 break
             with self._recovery_telemetry_limits():
                 status = self._observe(evidence, self.recovery[operation + '_observe_s'], retry_evidence)
-            self.event('FLIGHT_COMMAND_RECOVERY', operation=operation, attempt=attempt + 1, evidence=status, **fields)
+            self.event('FLIGHT_COMMAND_RECOVERY', operation=operation, attempt=attempt + 1,
+                       evidence=status, retries_sent=retries_sent, retry_limit=limit, **fields)
             if status == 'applied':
                 self.command_uncertain = False
                 return True
             if status != retry_evidence or attempt >= limit or self.in_progress:
                 break
             guard = self._retry_guard(guard, evidence, retry_evidence)
-        raise RuntimeError(f'VKFly {operation} 缺少有效 ACK，遥测判定 {status}')
+        if limit == 0:
+            detail = f'未收到有效 ACK，配置未启用重试，遥测判定 {status}'
+        elif retries_sent == limit:
+            detail = f'ACK 重试次数耗尽，仍未收到有效 ACK，遥测判定 {status}'
+        elif status == 'unknown':
+            detail = '未收到有效 ACK，遥测判定 unknown，未确认可补发，停止重试'
+        elif self.in_progress:
+            detail = '未收到最终 ACK，飞控回执仍为执行中，停止重试'
+        else:
+            detail = f'未收到有效 ACK，遥测判定 {status}，停止重试'
+        raise RuntimeError(f'VKFly {operation} {detail}（已重试 {retries_sent}/{limit} 次）')
 
     def _retry_guard(self, guard, evidence, retry_evidence):
         def check():

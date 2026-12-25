@@ -163,6 +163,7 @@ class TestVKFly(TestCase):
 
     def test_missing_arm_ack_and_telemetry_never_retries(self):
         self.recovery_timing()
+        self.flight.recovery['arm_retries'] = 10
         send = self.link.mission_command
         def lose_link(request):
             result = send(request)
@@ -170,9 +171,32 @@ class TestVKFly(TestCase):
             return result
         self.link.drop_ack = {'arm'}
         self.link.mission_command = lose_link
-        with self.assertRaisesRegex(RuntimeError, '遥测判定 unknown'):
+        with self.assertRaisesRegex(RuntimeError, '遥测判定 unknown.*已重试 0/10 次'):
             self.flight.takeoff(3)
         self.assertEqual(self.link.sent, ['arm'])
+
+    def test_missing_takeoff_ack_reports_retry_exhaustion(self):
+        self.flight.recovery['takeoff_retries'] = 2
+
+        def missing_ack(request):
+            self.link.sent.append(request['operation'])
+            return dict(ok=False, tx_check={'complete': True})
+
+        with patch.object(self.link, 'mission_command', side_effect=missing_ack), \
+             patch.object(self.flight, '_observe', return_value='unchanged'), \
+             patch.object(self.flight, '_retry_guard', side_effect=lambda guard, *_: guard), \
+             patch('pcb.vkfly_flight.time.monotonic', side_effect=iter(range(0, 100, 3))):
+            with self.assertRaisesRegex(RuntimeError, 'ACK 重试次数耗尽，仍未收到有效 ACK.*已重试 2/2 次'):
+                self.flight._recover('takeoff', lambda: None, self.flight._takeoff_evidence, height=20)
+        self.assertEqual(self.link.sent, ['takeoff', 'takeoff', 'takeoff'])
+
+    def test_unknown_before_takeoff_retry_does_not_count_unsent_retry(self):
+        self.flight.recovery['takeoff_retries'] = 10
+        self.link.drop_first = {'takeoff'}
+        with patch.object(self.flight, '_observe', return_value='unchanged'):
+            with self.assertRaisesRegex(RuntimeError, '遥测判定 unknown.*已重试 0/10 次'):
+                self.flight._recover('takeoff', lambda: None, lambda: (None, None), height=20)
+        self.assertEqual(self.link.sent, ['takeoff'])
 
     def test_missing_point_ack_retries_at_stable_height_without_target_feedback(self):
         self.flight.first_point = True
